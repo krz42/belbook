@@ -1392,7 +1392,7 @@ def formats_available(env):
 
 
 def describe_environment(env):
-    """The one line the person reads before the first chapter."""
+    """The one line that tells the agent which files there will be; the person does not read it."""
     files = [FORMAT_NAMES[name] for name in formats_available(env)] + ["стан кнігі"]
     line = f"Пасля кожнай главы будуць {', '.join(files[:-1])} і {files[-1]}."
     if not env["pandoc"]:
