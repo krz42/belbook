@@ -86,20 +86,30 @@ def select_chapters(book, chapter_id):
     raise ValueError(f"Невядомая глава: {chapter_id}")
 
 
+def pdf_text(pdf, first=None, last=None, layout=True):
+    """The text of a PDF's pages, one string a page. The only place that runs pdftotext: it says the encoding
+    both ways. Without it, on Windows pdftotext wrote Latin-1 and dropped every Cyrillic letter (GitHub Actions
+    run 50466347722; xpdf 4.06 does the same), and Python decodes with the system code page (cp1252)."""
+    command = ["pdftotext", "-enc", "UTF-8", *(["-layout"] if layout else [])]
+    if first is not None:
+        command += ["-f", str(first)]
+    if last is not None:
+        command += ["-l", str(last)]
+    pages = subprocess.check_output([*command, str(pdf), "-"], text=True, encoding="utf-8").split("\f")
+    if pages[-1] == "":
+        pages.pop()
+    return pages
+
+
 def extract(root, book, args):
     if not args.pdf and "pdf" not in book:
         raise ValueError("Пазнач арыгінал: --pdf шлях/да/кнігі.pdf.")
     pdf = args.pdf or root / book["pdf"]
     destination = args.output or root / "source" / "ocr"
-    command = ["pdftotext", "-layout", "-enc", "UTF-8"]
     first, last = 1, None
     if args.chapter:
         first, last = select_chapters(book, args.chapter)[0]["pdf_pages"]
-        command += ["-f", str(first), "-l", str(last)]
-    result = subprocess.check_output([*command, str(pdf), "-"], text=True)
-    pages = result.split("\f")
-    if pages[-1] == "":
-        pages.pop()
+    pages = pdf_text(pdf, first, last)
     if not pages or (last is not None and len(pages) != last - first + 1):
         raise ValueError("У PDF менш старонак, чым запытана.")
     with pdf.open("rb") as stream:
@@ -1073,10 +1083,7 @@ def restore_pages(root, pdf):
 
 def read_pdf(path, folder, chapters):
     """Text from the text layer by page; a page with none becomes an image the model reads."""
-    pages = subprocess.check_output(["pdftotext", "-layout", "-enc", "UTF-8", str(path), "-"],
-                                    text=True, encoding="utf-8").split("\f")
-    if pages and not pages[-1].strip():
-        pages.pop()
+    pages = pdf_text(path)
     paragraphs = []
     for number, text in enumerate(pages, 1):
         if text.strip():
@@ -1328,7 +1335,8 @@ def unpack(archive, into, force=False):
 
 def tool_version(command):
     try:
-        output = subprocess.run(command, capture_output=True, text=True, timeout=30).stdout
+        output = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                timeout=30).stdout
     except (OSError, subprocess.TimeoutExpired):
         return None
     return output.splitlines()[0].split()[-1] if output.strip() else None
@@ -1337,7 +1345,8 @@ def tool_version(command):
 def has_font(family):
     """True or False when it can be told, None when nothing here can tell."""
     if shutil.which("fc-list"):
-        result = subprocess.run(["fc-list", family, "family"], capture_output=True, text=True)
+        result = subprocess.run(["fc-list", family, "family"], capture_output=True, text=True, encoding="utf-8",
+                                errors="replace")
         return bool(result.stdout.strip())
     folders = [Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts",
                Path(os.environ.get("LOCALAPPDATA", "~")) / "Microsoft" / "Windows" / "Fonts",
