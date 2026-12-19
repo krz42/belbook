@@ -16,6 +16,8 @@ jobs:
     defaults:
       run:
         shell: bash
+    env:
+      PANDOC_VERSION: 3.6.4
     steps:
       - uses: actions/checkout@v4
 
@@ -27,13 +29,13 @@ jobs:
         if: runner.os != 'Windows'
         uses: pandoc/actions/setup@v1
         with:
-          version: 3.6.4
+          version: ${{ env.PANDOC_VERSION }}
 
       # pandoc/actions/setup unpacks with unzip, which Git Bash on Windows does not have.
       - name: Pandoc (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: choco install pandoc --version 3.6.4 -y --no-progress
+        run: choco install pandoc --version $env:PANDOC_VERSION -y --no-progress
 
       - name: XeLaTeX, Noto Serif і Poppler (Ubuntu)
         if: runner.os == 'Linux'

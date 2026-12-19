@@ -409,7 +409,7 @@ class PdfPages(unittest.TestCase):
                            "(assets/tall.png)\n\nТэкст казкі.\n")
         pdf = next((Path(self.tmp.name) / "dist").glob("*.pdf"))
         listed = subprocess.run(["pdfimages", "-list", pdf.name], cwd=pdf.parent, check=True,
-                                capture_output=True, text=True).stdout.splitlines()[2:]
+                                capture_output=True, text=True, encoding="utf-8").stdout.splitlines()[2:]
         with_images = {int(line.split()[0]) for line in listed}
         # A page with neither an image nor words beyond its number is a page the reader turns for nothing.
         empty = [number for number, page in enumerate(pages, 1)
@@ -449,7 +449,7 @@ class Cover(unittest.TestCase):
     def pdf_images(self):
         pdf = self.built(".pdf")
         listed = subprocess.run(["pdfimages", "-list", pdf.name], cwd=pdf.parent, check=True,
-                                capture_output=True, text=True).stdout.splitlines()[2:]
+                                capture_output=True, text=True, encoding="utf-8").stdout.splitlines()[2:]
         return [line.split() for line in listed]
 
     def first_page(self):
@@ -741,7 +741,7 @@ class NewBook(unittest.TestCase):
         self.assertTrue(all(len((folder / part["source"]).read_text(encoding="utf-8")) <= belbook.PART_CHARS * 1.1
                             for part in parts))
 
-    @unittest.skipUnless(shutil.which("pdftotext") and shutil.which("pdftoppm"), "poppler is not installed")
+    @unittest.skipUnless(shutil.which("pdftotext") and shutil.which("pdftoppm"), "Poppler is not installed")
     def test_pdf_text_layer_and_a_page_to_read_from_its_image(self):
         pages = [f"Chapter 1\n{PARAGRAPH}", "", f"Chapter 2\n{PARAGRAPH}"]
         folder, book = self.new("town.pdf", lambda p: minimal_pdf(p, pages), chapters="1-2,3")
@@ -751,7 +751,7 @@ class NewBook(unittest.TestCase):
         self.assertIn("<!-- read-page: source/pages/pdf-0002.png -->", source)
         self.assertTrue((folder / "source" / "pages" / "pdf-0002.png").exists())
 
-    @unittest.skipUnless(shutil.which("pdftotext") and shutil.which("pdftoppm"), "poppler is not installed")
+    @unittest.skipUnless(shutil.which("pdftotext") and shutil.which("pdftoppm"), "Poppler is not installed")
     def test_pages_to_read_come_back_from_the_original_in_a_new_chat(self):
         # The state never carries page images; the original attached again gives them back.
         pages = [f"Chapter 1\n{PARAGRAPH}", ""]

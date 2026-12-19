@@ -88,8 +88,8 @@ def select_chapters(book, chapter_id):
 
 def pdf_text(pdf, first=None, last=None, layout=True):
     """The text of a PDF's pages, one string a page. The only place that runs pdftotext: it says the encoding
-    both ways, since pdftotext's default and Python's are the system's own (Latin-1 and cp1252 on Windows),
-    which drop every Cyrillic letter."""
+    both ways. Without it, on Windows pdftotext wrote Latin-1 and dropped every Cyrillic letter (GitHub Actions
+    run 50466347722; xpdf 4.06 does the same), and Python decodes with the system code page (cp1252)."""
     command = ["pdftotext", "-enc", "UTF-8", *(["-layout"] if layout else [])]
     if first is not None:
         command += ["-f", str(first)]
@@ -1335,7 +1335,8 @@ def unpack(archive, into, force=False):
 
 def tool_version(command):
     try:
-        output = subprocess.run(command, capture_output=True, text=True, timeout=30).stdout
+        output = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                timeout=30).stdout
     except (OSError, subprocess.TimeoutExpired):
         return None
     return output.splitlines()[0].split()[-1] if output.strip() else None
@@ -1344,7 +1345,8 @@ def tool_version(command):
 def has_font(family):
     """True or False when it can be told, None when nothing here can tell."""
     if shutil.which("fc-list"):
-        result = subprocess.run(["fc-list", family, "family"], capture_output=True, text=True)
+        result = subprocess.run(["fc-list", family, "family"], capture_output=True, text=True, encoding="utf-8",
+                                errors="replace")
         return bool(result.stdout.strip())
     folders = [Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts",
                Path(os.environ.get("LOCALAPPDATA", "~")) / "Microsoft" / "Windows" / "Fonts",
