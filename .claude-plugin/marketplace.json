@@ -1,0 +1,14 @@
+{
+  "name": "belbook",
+  "owner": {
+    "name": "belbook"
+  },
+  "description": "belbook: пераклад кніг на беларускую.",
+  "plugins": [
+    {
+      "name": "belbook",
+      "source": "./",
+      "description": "Пераклад кнігі на беларускую главу за главой: пасля кожнай главы кніга ў MD, EPUB і PDF і стан, з якім можна працягнуць."
+    }
+  ]
+}

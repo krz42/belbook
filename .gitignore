@@ -1,0 +1,4 @@
+__pycache__/
+*.log
+translated-books/*/source/
+translated-books/*/dist/

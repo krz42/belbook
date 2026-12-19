@@ -1,0 +1,733 @@
+[
+  {
+    "source_lang": "he",
+    "original": "מוטילי",
+    "belarusian": "Моталь",
+    "aliases": [
+      "ממוטילי",
+      "במוטילי",
+      "מוטלה",
+      "מוטלה (בלארוס)",
+      "Motele",
+      "Motol"
+    ],
+    "forms": [
+      "Моталя",
+      "Моталі",
+      "мотальскія",
+      "мотальскіх",
+      "маталяне",
+      "маталян",
+      "маталяніну",
+      "мотальскімі",
+      "мотальскага",
+      "мотальскі",
+      "Моталем"
+    ],
+    "status": "verified",
+    "sources": [
+      "https://be.wikipedia.org/wiki/%D0%9C%D0%BE%D1%82%D0%B0%D0%BB%D1%8C",
+      "https://www.zikaron.tourolib.org/motele"
+    ],
+    "note": "Назва мястэчка ў аповедзе і ў загалоўку.",
+    "check": true
+  },
+  {
+    "source_lang": "he",
+    "original": "מחוז קוברין",
+    "belarusian": "Кобрынскі павет",
+    "aliases": [
+      "קוברין"
+    ],
+    "forms": [],
+    "status": "verified",
+    "sources": [
+      "https://be.wikipedia.org/wiki/%D0%9A%D0%BE%D0%B1%D1%80%D1%8B%D0%BD%D1%81%D0%BA%D1%96_%D0%BF%D0%B0%D0%B2%D0%B5%D1%82",
+      "https://www.zikaron.tourolib.org/motele"
+    ],
+    "note": "Гістарычная адміністрацыйная адзінка.",
+    "check": true
+  },
+  {
+    "source_lang": "he",
+    "original": "פלך הורודנא",
+    "belarusian": "Гродзенская губерня",
+    "aliases": [],
+    "forms": [
+      "Гродзенскай губерні"
+    ],
+    "status": "verified",
+    "sources": [
+      "https://be.wikipedia.org/wiki/%D0%93%D1%80%D0%BE%D0%B4%D0%B7%D0%B5%D0%BD%D1%81%D0%BA%D0%B0%D1%8F_%D0%B3%D1%83%D0%B1%D0%B5%D1%80%D0%BD%D1%8F",
+      "https://www.zikaron.tourolib.org/motele"
+    ],
+    "note": "",
+    "check": true
+  },
+  {
+    "source_lang": "he",
+    "original": "פלך מינסק",
+    "belarusian": "Мінская губерня",
+    "aliases": [],
+    "forms": [
+      "Мінскай губерняй",
+      "Мінскай губерні"
+    ],
+    "status": "verified",
+    "sources": [
+      "https://be.wikipedia.org/wiki/%D0%9C%D1%96%D0%BD%D1%81%D0%BA%D0%B0%D1%8F_%D0%B3%D1%83%D0%B1%D0%B5%D1%80%D0%BD%D1%8F",
+      "https://www.zikaron.tourolib.org/motele"
+    ],
+    "note": "",
+    "check": true
+  },
+  {
+    "source_lang": "he",
+    "original": "מינסק",
+    "belarusian": "Мінск",
+    "aliases": [
+      "ממינסק",
+      "למינסק"
+    ],
+    "forms": [
+      "Мінска",
+      "Мінску",
+      "Мінскай губерняй",
+      "Мінскай губерні"
+    ],
+    "status": "verified",
+    "sources": [
+      "https://be.wikipedia.org/wiki/%D0%9C%D1%96%D0%BD%D1%81%D0%BA"
+    ],
+    "note": "",
+    "check": true
+  },
+  {
+    "source_lang": "he",
+    "original": "ריגה",
+    "belarusian": "Рыга",
+    "aliases": [
+      "לריגה",
+      "מריגה"
+    ],
+    "forms": [
+      "Рыгу",
+      "Рыгі"
+    ],
+    "status": "verified",
+    "sources": [
+      "https://be.wikipedia.org/wiki/%D0%A0%D1%8B%D0%B3%D0%B0"
+    ],
+    "note": "",
+    "check": true
+  },
+  {
+    "source_lang": "he",
+    "original": "פינסק",
+    "belarusian": "Пінск",
+    "aliases": [],
+    "forms": [
+      "Пінскія балоты",
+      "Пінскіх балот",
+      "Пінска",
+      "Пінску",
+      "пінскі",
+      "пінскіх",
+      "пінчукоў"
+    ],
+    "status": "verified",
+    "sources": [
+      "https://be.wikipedia.org/wiki/%D0%9F%D1%96%D0%BD%D1%81%D0%BA",
+      "https://www.zikaron.tourolib.org/motele"
+    ],
+    "note": "",
+    "check": true
+  },
+  {
+    "source_lang": "he",
+    "original": "בצות פינסק",
+    "belarusian": "Пінскія балоты",
+    "aliases": [],
+    "forms": [
+      "Пінскіх балот"
+    ],
+    "status": "verified",
+    "sources": [
+      "https://www.zikaron.tourolib.org/motele"
+    ],
+    "note": "Захоўваецца назва з арыгінала.",
+    "check": true
+  },
+  {
+    "source_lang": "he",
+    "original": "הדניפר",
+    "belarusian": "Дняпро",
+    "aliases": [
+      "דניפר",
+      "דנייפר"
+    ],
+    "forms": [],
+    "status": "verified",
+    "sources": [
+      "https://be.wikipedia.org/wiki/%D0%94%D0%BD%D1%8F%D0%BF%D1%80%D0%BE"
+    ],
+    "note": "",
+    "check": true
+  },
+  {
+    "source_lang": "he",
+    "original": "הנימאן",
+    "belarusian": "Нёман",
+    "aliases": [
+      "ניימן (נהר)",
+      "נמן"
+    ],
+    "forms": [
+      "Нёмана"
+    ],
+    "status": "verified",
+    "sources": [
+      "https://be.wikipedia.org/wiki/%D0%9D%D1%91%D0%BC%D0%B0%D0%BD"
+    ],
+    "note": "",
+    "check": true
+  },
+  {
+    "source_lang": "he",
+    "original": "הוויסלה",
+    "belarusian": "Вісла",
+    "aliases": [
+      "וויסלה",
+      "ויסלה"
+    ],
+    "forms": [
+      "Віслы",
+      "Віслу",
+      "Вісле"
+    ],
+    "status": "verified",
+    "sources": [
+      "https://be.wikipedia.org/wiki/%D0%92%D1%96%D1%81%D0%BB%D0%B0"
+    ],
+    "note": "",
+    "check": true
+  },
+  {
+    "source_lang": "he",
+    "original": "פרוסיה",
+    "belarusian": "Прусія",
+    "aliases": [],
+    "forms": [
+      "Прусіі"
+    ],
+    "status": "verified",
+    "sources": [
+      "https://be.wikipedia.org/wiki/%D0%9F%D1%80%D1%83%D1%81%D1%96%D1%8F"
+    ],
+    "note": "",
+    "check": true
+  },
+  {
+    "source_lang": "he",
+    "original": "דאנציג",
+    "belarusian": "Данцыг",
+    "aliases": [
+      "דנציג",
+      "Danzig"
+    ],
+    "forms": [
+      "Данцыга"
+    ],
+    "status": "verified",
+    "sources": [
+      "https://be.wikipedia.org/wiki/%D0%93%D0%B4%D0%B0%D0%BD%D1%8C%D1%81%D0%BA",
+      "https://www.zikaron.tourolib.org/motele"
+    ],
+    "note": "Гістарычная назва Гданьска, ужытая аўтарам.",
+    "check": true
+  },
+  {
+    "source_lang": "he",
+    "original": "שוליץ",
+    "belarusian": "Шуліц",
+    "aliases": [
+      "Schulitz",
+      "Solec Kujawski"
+    ],
+    "forms": [
+      "Шуліца"
+    ],
+    "status": "verified",
+    "sources": [
+      "https://www.muzeum.soleckujawski.pl/wystawa/dzieje-solca/dzieje-eng/",
+      "https://www.wikidata.org/wiki/Q161912",
+      "https://www.zikaron.tourolib.org/motele"
+    ],
+    "note": "Гістарычная назва Сольца Куяўскага і пункт сплаву лесу.",
+    "check": true
+  },
+  {
+    "source_lang": "he",
+    "original": "ממל",
+    "belarusian": "Мемель",
+    "aliases": [
+      "Memel",
+      "קלייפדה"
+    ],
+    "forms": [
+      "Мемеля"
+    ],
+    "status": "verified",
+    "sources": [
+      "https://be.wikipedia.org/wiki/%D0%9A%D0%BB%D0%B0%D0%B9%D0%BF%D0%B5%D0%B4%D0%B0",
+      "https://www.zikaron.tourolib.org/motele"
+    ],
+    "note": "Тут гістарычная назва Клайпеды.",
+    "check": true
+  },
+  {
+    "source_lang": "he",
+    "original": "רוס",
+    "belarusian": "Рус",
+    "aliases": [
+      "Ruß",
+      "Rusnė"
+    ],
+    "forms": [
+      "Руса"
+    ],
+    "status": "verified",
+    "sources": [
+      "https://www.journals.vu.lt/lietuvos-istorijos-studijos/en/article/view/18869",
+      "https://lt.wikipedia.org/wiki/Rusn%C4%97_(miestelis)",
+      "https://www.zikaron.tourolib.org/motele"
+    ],
+    "note": "Атаясамліваецца з Руснэ ў дэльце Нёмана, гістарычным пунктам сплаву лесу.",
+    "check": true
+  },
+  {
+    "source_lang": "he",
+    "original": "ערלים",
+    "belarusian": "неабрэзаныя",
+    "aliases": [
+      "ערל",
+      "ערלי",
+      "להערל",
+      "להערלים",
+      "והערלים",
+      "הערל",
+      "הערלים",
+      "בערליה"
+    ],
+    "forms": [
+      "неабрэзанымі",
+      "сяляне",
+      "сялян",
+      "сялянамі",
+      "селянін",
+      "селяніна",
+      "селяніну",
+      "суседу-селяніну",
+      "людзей",
+      "работнікі",
+      "работніку",
+      "найманых",
+      "сялянскае",
+      "сялянскага"
+    ],
+    "status": "proposed",
+    "sources": [
+      "https://www.zikaron.tourolib.org/motele"
+    ],
+    "note": "У цытаваным мястэчкавым ужытку «неабрэзаныя», у аповедзе звычайна «сяляне».",
+    "check": true
+  },
+  {
+    "source_lang": "he",
+    "original": "פסח",
+    "belarusian": "Песах",
+    "aliases": [
+      "בפסח"
+    ],
+    "forms": [
+      "Песаха",
+      "Песахам",
+      "песахавым",
+      "песахавыя",
+      "песахавай",
+      "песахавы"
+    ],
+    "status": "verified",
+    "sources": [
+      "https://be.wikipedia.org/wiki/%D0%9F%D0%B5%D1%81%D0%B0%D1%85"
+    ],
+    "note": "",
+    "check": true
+  },
+  {
+    "source_lang": "he",
+    "original": "פורים",
+    "belarusian": "Пурым",
+    "aliases": [
+      "בפורים"
+    ],
+    "forms": [
+      "пурымаўскія",
+      "пурымаўскіх",
+      "пурымаўскі"
+    ],
+    "status": "verified",
+    "sources": [
+      "https://be.wikipedia.org/wiki/%D0%9F%D1%83%D1%80%D1%8B%D0%BC"
+    ],
+    "note": "",
+    "check": true
+  },
+  {
+    "source_lang": "he",
+    "original": "מצה",
+    "belarusian": "маца",
+    "aliases": [],
+    "forms": [
+      "мацы",
+      "мацу"
+    ],
+    "status": "verified",
+    "sources": [
+      "https://be.wikipedia.org/wiki/%D0%9C%D0%B0%D1%86%D0%B0"
+    ],
+    "note": "",
+    "check": true
+  },
+  {
+    "source_lang": "he",
+    "original": "חלה",
+    "belarusian": "хала",
+    "aliases": [],
+    "forms": [
+      "халы"
+    ],
+    "status": "verified",
+    "sources": [
+      "https://be.wikipedia.org/wiki/%D0%A5%D0%B0%D0%BB%D0%B0"
+    ],
+    "note": "Іўрыцкая форма חלה таксама можа быць дзеясловам «захварэў». Правяраецца па кантэксце.",
+    "check": false
+  },
+  {
+    "source_lang": "he",
+    "original": "חג הלידה",
+    "belarusian": "Каляды",
+    "aliases": [],
+    "forms": [
+      "Калядаў"
+    ],
+    "status": "verified",
+    "sources": [
+      "https://www.zikaron.tourolib.org/motele"
+    ],
+    "note": "Аўтарскае «свята нараджэння» ў апісанні сялянскага года.",
+    "check": true
+  },
+  {
+    "source_lang": "he",
+    "original": "בולבוסין",
+    "belarusian": "бульба",
+    "aliases": [],
+    "forms": [
+      "бульбы",
+      "бульбу",
+      "бульбай"
+    ],
+    "status": "verified",
+    "sources": [
+      "https://www.zikaron.tourolib.org/motele"
+    ],
+    "note": "",
+    "check": true
+  },
+  {
+    "source_lang": "he",
+    "original": "זכות התרמיל",
+    "belarusian": "права на торбу",
+    "aliases": [],
+    "forms": [],
+    "status": "proposed",
+    "sources": [
+      "https://www.zikaron.tourolib.org/motele"
+    ],
+    "note": "Права пастуха на падарункі ў святы дадаткова да грошай.",
+    "check": true
+  },
+  {
+    "source_lang": "he",
+    "original": "נחלה מבוהלת",
+    "belarusian": "спадчына, ухопленая спехам",
+    "aliases": [],
+    "forms": [
+      "спадчыну, ухопленую спехам"
+    ],
+    "status": "proposed",
+    "sources": [
+      "https://www.sefaria.org/Proverbs.20.21?lang=bi",
+      "https://www.zikaron.tourolib.org/motele"
+    ],
+    "note": "Цытатная алюзія на Прыпавесці 20:21.",
+    "check": true
+  },
+  {
+    "source_lang": "he",
+    "original": "רומנטשוק",
+    "belarusian": "Раманчук",
+    "aliases": [],
+    "forms": [
+      "Раманчуком"
+    ],
+    "status": "proposed",
+    "sources": [
+      "https://www.zikaron.tourolib.org/motele"
+    ],
+    "note": "Чытанне прозвішча па скане і мясцовая форма.",
+    "check": true
+  },
+  {
+    "source_lang": "he",
+    "original": "פאבליוק",
+    "belarusian": "Паўлюк",
+    "aliases": [],
+    "forms": [
+      "Паўлюкоў"
+    ],
+    "status": "proposed",
+    "sources": [
+      "https://www.zikaron.tourolib.org/motele"
+    ],
+    "note": "",
+    "check": true
+  },
+  {
+    "source_lang": "he",
+    "original": "ראובן",
+    "belarusian": "Рувэн",
+    "aliases": [],
+    "forms": [
+      "Рувэнавым"
+    ],
+    "status": "proposed",
+    "sources": [
+      "https://www.zikaron.tourolib.org/motele"
+    ],
+    "note": "Рабочая форма асабовага імя ў мясцовым асяроддзі.",
+    "check": true
+  },
+  {
+    "source_lang": "he",
+    "original": "חיים צ׳מרינסקי",
+    "belarusian": "Хаім Чамярынскі",
+    "aliases": [
+      "חיים צ'מרינסקי",
+      "Q4302571",
+      "Hayim Tshemerinsky",
+      "Chaim Chemerinsky"
+    ],
+    "forms": [],
+    "status": "proposed",
+    "sources": [
+      "https://www.zikaron.tourolib.org/motele",
+      "https://www.wikidata.org/wiki/Q4302571"
+    ],
+    "note": "Рабочая беларуская форма. Каталог дае Tshemerinsky, Hayim.",
+    "check": false
+  },
+  {
+    "source_lang": "he",
+    "original": "פרוזשאני",
+    "belarusian": "Пружаны",
+    "aliases": [],
+    "forms": [
+      "Пружан"
+    ],
+    "status": "verified",
+    "sources": [
+      "https://be.wikipedia.org/wiki/Пружаны"
+    ],
+    "note": "Ужываецца ў другой главе.",
+    "check": true
+  },
+  {
+    "source_lang": "he",
+    "original": "קידוש",
+    "belarusian": "кідуш",
+    "aliases": [],
+    "forms": [
+      "кідушу"
+    ],
+    "status": "verified",
+    "sources": [
+      "https://en.wikipedia.org/wiki/Kiddush"
+    ],
+    "note": "Ужываецца ў другой главе.",
+    "check": true
+  },
+  {
+    "source_lang": "he",
+    "original": "חנוכה",
+    "belarusian": "Ханука",
+    "aliases": [],
+    "forms": [
+      "ханукальныя",
+      "ханукальных",
+      "Хануку",
+      "Ханукі",
+      "ханукальная",
+      "ханукальны",
+      "ханукальнага"
+    ],
+    "status": "verified",
+    "sources": [
+      "https://be.wikipedia.org/wiki/Ханука"
+    ],
+    "note": "Ужываецца ў другой главе.",
+    "check": true
+  },
+  {
+    "source_lang": "he",
+    "original": "חשוון",
+    "belarusian": "хешван",
+    "aliases": [],
+    "forms": [
+      "хешвана"
+    ],
+    "status": "verified",
+    "sources": [
+      "https://en.wikipedia.org/wiki/Cheshvan"
+    ],
+    "note": "Ужываецца ў другой главе.",
+    "check": true
+  },
+  {
+    "source_lang": "he",
+    "original": "לינטשני",
+    "belarusian": "Лінтшні",
+    "aliases": [],
+    "forms": [],
+    "status": "proposed",
+    "sources": [
+      "https://www.zikaron.tourolib.org/motele"
+    ],
+    "note": "Друкаваная старонка 18. Рабочае чытанне назвы паўднёвага кірмашу, месца яшчэ не атаясамлена.",
+    "check": false
+  },
+  {
+    "source_lang": "he",
+    "original": "עוזר וייצמן",
+    "belarusian": "Ойзэр Вейцман",
+    "aliases": [
+      "עזר וייצמן",
+      "ע־ר ווי־ן"
+    ],
+    "forms": [
+      "Ойзэра Вейцмана"
+    ],
+    "status": "verified",
+    "sources": [
+      "https://kehilalinks.jewishgen.org/motol/weizmann_family_from_motol.htm"
+    ],
+    "note": "Бацька Хаіма Вейцмана.",
+    "check": true
+  },
+  {
+    "source_lang": "he",
+    "original": "פוריציה",
+    "belarusian": "Парэчча",
+    "aliases": [],
+    "forms": [
+      "Парэччы",
+      "Парэчча"
+    ],
+    "status": "verified",
+    "sources": [
+      "https://knihi-online.com/siadziby-bielarusi-2003.html?page=7",
+      "https://pawet.net/files/skirmunt_2018.pdf"
+    ],
+    "note": "Назва ў шостай главе.",
+    "check": true
+  },
+  {
+    "source_lang": "he",
+    "original": "יאסלדה",
+    "belarusian": "Ясельда",
+    "aliases": [],
+    "forms": [
+      "Ясельды",
+      "Ясельдзе"
+    ],
+    "status": "verified",
+    "sources": [
+      "https://be.wikipedia.org/wiki/Ясельда"
+    ],
+    "note": "Назва ў шостай главе.",
+    "check": true
+  },
+  {
+    "source_lang": "he",
+    "original": "מרציץ",
+    "belarusian": "Мерчыцы",
+    "aliases": [],
+    "forms": [
+      "Мерчыцаў",
+      "Мерчыцах"
+    ],
+    "status": "verified",
+    "sources": [
+      "https://wmbel.by/index.php/marshruty/yaselda",
+      "https://ethnoby.org/lakatsyi/564584424"
+    ],
+    "note": "Вёска Пінскага раёна ля ўпадзення Агінскага канала ў Ясельду.",
+    "check": true
+  },
+  {
+    "source_lang": "he",
+    "original": "רח״ש",
+    "belarusian": "РХШ",
+    "note": "Скарот ад раў, хазан, шамаш (або шохет). У кнізе — вясельныя выплаты.",
+    "sources": [
+      "https://gola-tkuma.co.il/לודביפול-מש-שורצמן-4ב/"
+    ],
+    "status": "verified",
+    "check": false
+  },
+  {
+    "source_lang": "he",
+    "original": "חולוזינא",
+    "belarusian": "Халозіна",
+    "note": "Вёска на дарозе ў Пінск. Вялікі Халажын і Малы Халажын — магчымыя адпаведнікі.",
+    "sources": [
+      "https://www.zikaron.tourolib.org/motele"
+    ],
+    "status": "working",
+    "check": false
+  },
+  {
+    "source_lang": "he",
+    "original": "לאהישין",
+    "belarusian": "Лагішын",
+    "note": "Найбольш верагоднае атаясамленне паводле скана і геаграфіі.",
+    "sources": [
+      "https://cdp.jewishgen.org/eastern-europe/belarus/lahishyn"
+    ],
+    "status": "working",
+    "check": false
+  },
+  {
+    "source_lang": "he",
+    "original": "קרלין",
+    "belarusian": "Карлін",
+    "note": "Гістарычнае прадмесце Каралін, цяпер частка Пінска.",
+    "sources": [
+      "https://www.zikaron.tourolib.org/archival-records/karalin"
+    ],
+    "status": "verified",
+    "check": false
+  }
+]

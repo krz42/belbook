@@ -1,0 +1,103 @@
+name: Праверка
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  check:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: pandoc/actions/setup@v1
+        with:
+          version: 3.6.4
+
+      - name: XeLaTeX, Noto Serif і Poppler (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq texlive-xetex texlive-latex-extra texlive-lang-cyrillic fonts-noto-core poppler-utils
+
+      - name: XeLaTeX (macOS, Windows)
+        if: runner.os != 'Linux'
+        uses: teatimeguest/setup-texlive-action@v3
+        with:
+          packages: |
+            scheme-basic
+            xetex
+            fontspec
+            unicode-math
+            lm-math
+            amsfonts
+            geometry
+            hyperref
+            bookmark
+            xurl
+            upquote
+            microtype
+            parskip
+            xcolor
+            etoolbox
+            ragged2e
+            eso-pic
+            fancyhdr
+            truncate
+            footnotehyper
+            babel
+            graphics
+
+      - name: Noto Serif і Poppler (macOS)
+        if: runner.os == 'macOS'
+        run: brew install --cask font-noto-serif && brew install poppler
+
+      - name: Noto Serif і Poppler (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install poppler -y --no-progress
+          $base = "https://github.com/notofonts/notofonts.github.io/raw/main/fonts/NotoSerif/hinted/ttf"
+          foreach ($style in "Regular", "Bold", "Italic", "BoldItalic") {
+            $file = "NotoSerif-$style.ttf"
+            Invoke-WebRequest "$base/$file" -OutFile "$env:RUNNER_TEMP\$file"
+            Copy-Item "$env:RUNNER_TEMP\$file" "C:\Windows\Fonts\$file"
+            New-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts" `
+              -Name "Noto Serif $style (TrueType)" -Value $file -PropertyType String -Force | Out-Null
+          }
+
+      - name: Асяроддзе
+        run: python belbook env
+
+      - name: Тэсты
+        run: python -m unittest discover -s tests -v
+
+      - name: Поўная зборка кнігі-прыкладу
+        run: python belbook build
+
+      - name: Ёсць MD, EPUB і PDF; MD супадае з тым, што ў рэпазіторыі
+        run: |
+          book="translated-books/tshemerinsky-motele"
+          name="Majo miastečka Motal — Chaim Čamiarynski"
+          for ext in md epub pdf; do test -s "$book/dist/$name.$ext"; done
+          cmp "$book/dist/$name.md" "$book/$name.md"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: motele-${{ matrix.os }}
+          path: translated-books/tshemerinsky-motele/dist/

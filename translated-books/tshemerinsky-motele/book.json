@@ -1,0 +1,337 @@
+{
+  "id": "tshemerinsky-motele",
+  "title": "Маё мястэчка Моталь",
+  "original_title": "עיירתי מוטילי",
+  "author": {
+    "name": "חיים צ׳מרינסקי",
+    "be": "Хаім Чамярынскі",
+    "file_as": "Tshemerinsky, Hayim"
+  },
+  "original_lang": "he",
+  "model": "GPT-6.2 Sol",
+  "edition": "Рэшумот, т. 2, Тэль-Авіў, 1927",
+  "edition_url": "https://www.zikaron.tourolib.org/motele",
+  "parts": true,
+  "chapters": [
+    {
+      "id": "front",
+      "title": "Пра выданне",
+      "pdf_pages": [
+        1,
+        3
+      ],
+      "source": "source/front.he.md",
+      "translation": "chapters/front.be.md",
+      "original_notes": []
+    },
+    {
+      "id": "preface",
+      "title": "Прадмова Альтэра Друянава",
+      "pdf_pages": [
+        4,
+        5
+      ],
+      "print_pages": [
+        5,
+        6
+      ],
+      "source": "source/preface.he.md",
+      "translation": "chapters/preface.be.md",
+      "original_notes": [
+        "epitaph"
+      ]
+    },
+    {
+      "id": "ch01",
+      "title": "Моталь, яго яўрэі і неяўрэі",
+      "pilot": true,
+      "pdf_pages": [
+        6,
+        8
+      ],
+      "print_pages": [
+        7,
+        9
+      ],
+      "source": "source/ch01.he.md",
+      "translation": "chapters/ch01.be.md",
+      "original_notes": []
+    },
+    {
+      "id": "ch02",
+      "title": "Наём сялян на плыты",
+      "pdf_pages": [
+        8,
+        12
+      ],
+      "print_pages": [
+        9,
+        13
+      ],
+      "source": "source/ch02.he.md",
+      "translation": "chapters/ch02.be.md",
+      "original_notes": []
+    },
+    {
+      "id": "ch03",
+      "title": "Пазыкі пад працэнты і іншыя заробкі",
+      "pdf_pages": [
+        12,
+        16
+      ],
+      "print_pages": [
+        13,
+        17
+      ],
+      "source": "source/ch03.he.md",
+      "translation": "chapters/ch03.be.md",
+      "original_notes": [
+        "feasts"
+      ]
+    },
+    {
+      "id": "ch04",
+      "title": "Рамеснікі",
+      "pdf_pages": [
+        17,
+        19
+      ],
+      "print_pages": [
+        18,
+        20
+      ],
+      "source": "source/ch04.he.md",
+      "translation": "chapters/ch04.be.md",
+      "original_notes": []
+    },
+    {
+      "id": "ch05",
+      "title": "Служкі святой справы",
+      "pdf_pages": [
+        19,
+        34
+      ],
+      "print_pages": [
+        20,
+        35
+      ],
+      "source": "source/ch05.he.md",
+      "translation": "chapters/ch05.be.md",
+      "original_notes": [
+        "birth"
+      ]
+    },
+    {
+      "id": "ch06",
+      "title": "Яўрэі пры панскіх дварах",
+      "pdf_pages": [
+        34,
+        38
+      ],
+      "print_pages": [
+        35,
+        39
+      ],
+      "source": "source/ch06.he.md",
+      "translation": "chapters/ch06.be.md",
+      "original_notes": []
+    },
+    {
+      "id": "ch07",
+      "title": "Бабуля Рэхель",
+      "pdf_pages": [
+        39,
+        42
+      ],
+      "print_pages": [
+        40,
+        43
+      ],
+      "source": "source/ch07.he.md",
+      "translation": "chapters/ch07.be.md",
+      "original_notes": []
+    },
+    {
+      "id": "ch08",
+      "title": "Бабуліны ўспаміны",
+      "pdf_pages": [
+        42,
+        46
+      ],
+      "print_pages": [
+        43,
+        47
+      ],
+      "source": "source/ch08.he.md",
+      "translation": "chapters/ch08.be.md",
+      "original_notes": []
+    },
+    {
+      "id": "ch09",
+      "title": "Вуліцы Моталя і Лейб-пераплётчык",
+      "pdf_pages": [
+        46,
+        49
+      ],
+      "print_pages": [
+        47,
+        50
+      ],
+      "source": "source/ch09.he.md",
+      "translation": "chapters/ch09.be.md",
+      "original_notes": []
+    },
+    {
+      "id": "ch10",
+      "title": "Дзядзькі Шмэрыл і Ісраэль",
+      "pdf_pages": [
+        49,
+        55
+      ],
+      "print_pages": [
+        50,
+        56
+      ],
+      "source": "source/ch10.he.md",
+      "translation": "chapters/ch10.be.md",
+      "original_notes": []
+    },
+    {
+      "id": "ch11",
+      "title": "Элькана Тайтш",
+      "pdf_pages": [
+        55,
+        59
+      ],
+      "print_pages": [
+        56,
+        60
+      ],
+      "source": "source/ch11.he.md",
+      "translation": "chapters/ch11.be.md",
+      "original_notes": []
+    },
+    {
+      "id": "ch12",
+      "title": "Мотальскія постаці",
+      "pdf_pages": [
+        59,
+        82
+      ],
+      "print_pages": [
+        60,
+        83
+      ],
+      "source": "source/ch12.he.md",
+      "translation": "chapters/ch12.be.md",
+      "original_notes": [
+        "rumal"
+      ]
+    },
+    {
+      "id": "ch13",
+      "title": "У доме вучэння",
+      "pdf_pages": [
+        82,
+        89
+      ],
+      "print_pages": [
+        83,
+        90
+      ],
+      "source": "source/ch13.he.md",
+      "translation": "chapters/ch13.be.md",
+      "original_notes": []
+    },
+    {
+      "id": "ch14",
+      "title": "Бацька",
+      "pdf_pages": [
+        90,
+        98
+      ],
+      "print_pages": [
+        91,
+        99
+      ],
+      "source": "source/ch14.he.md",
+      "translation": "chapters/ch14.be.md",
+      "original_notes": []
+    },
+    {
+      "id": "ch15",
+      "title": "Шабат і святы ў нашым доме",
+      "pdf_pages": [
+        98,
+        109
+      ],
+      "print_pages": [
+        99,
+        110
+      ],
+      "source": "source/ch15.he.md",
+      "translation": "chapters/ch15.be.md",
+      "original_notes": [
+        "tabchik"
+      ]
+    },
+    {
+      "id": "ch16",
+      "title": "Бацькавы справы",
+      "pdf_pages": [
+        110,
+        116
+      ],
+      "print_pages": [
+        111,
+        117
+      ],
+      "source": "source/ch16.he.md",
+      "translation": "chapters/ch16.be.md",
+      "original_notes": []
+    },
+    {
+      "id": "ch17",
+      "title": "Развітанне з Моталем",
+      "pdf_pages": [
+        116,
+        123
+      ],
+      "print_pages": [
+        117,
+        124
+      ],
+      "source": "source/ch17.he.md",
+      "translation": "chapters/ch17.be.md",
+      "original_notes": []
+    }
+  ],
+  "assets": [
+    "assets/motele-portrait.png"
+  ],
+  "release": {
+    "filename": "Majo miastečka Motal — Chaim Čamiarynski",
+    "cover": "assets/motele-cover.jpg",
+    "metadata": {
+      "contributor": [
+        {
+          "text": "Альтэр Друянаў",
+          "role": "edt"
+        }
+      ],
+      "identifier": "urn:uuid:63cadb8b-c730-4501-bbd5-fb9ad83deb6a",
+      "description": "«Маё мястэчка Моталь» Хаіма Чамярынскага — успаміны пра яўрэйскае жыццё ў палескім мястэчку ў другой палове XIX стагоддзя. Поўны беларускі пераклад з іўрыту паводле выдання ў зборніку «Рэшумот» (Тэль-Авіў, 1927), з прадмовай Альтэра Друянава і партрэтам аўтара. Нейрапераклад: GPT-6.2 Sol.",
+      "subject": "Успаміны пра яўрэйскае жыццё ў Моталі ў другой палове XIX стагоддзя",
+      "keywords": [
+        "Моталь",
+        "Хаім Чамярынскі",
+        "Палессе",
+        "Беларусь",
+        "яўрэйская гісторыя",
+        "успаміны",
+        "пераклад з іўрыту"
+      ],
+      "source": "https://www.zikaron.tourolib.org/motele"
+    }
+  }
+}
