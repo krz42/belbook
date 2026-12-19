@@ -822,7 +822,10 @@ class ErrorsInBelarusian(unittest.TestCase):
     def assert_belarusian(self, stderr, folder):
         self.assertTrue(stderr.startswith("belbook: "), stderr)
         self.assertNotIn("Traceback", stderr)
-        words = stderr.replace(str(folder), "").replace("belbook", "").replace("book.json", "")
+        # A path is the person's own, in whatever words it has (macOS gives /private/var/… for /var/…).
+        for path in (str(Path(folder).resolve()), str(folder)):
+            stderr = stderr.replace(path, "")
+        words = stderr.replace("belbook", "").replace("book.json", "")
         self.assertIsNone(re.search(r"[a-z]{4,}", words), stderr)  # English words; EPUB, ZIP are names
 
     def test_a_file_that_is_not_a_zip(self):

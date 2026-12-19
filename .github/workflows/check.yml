@@ -25,9 +25,17 @@ jobs:
         with:
           python-version: "3.12"
 
-      - uses: pandoc/actions/setup@v1
+      - name: Pandoc (Ubuntu, macOS)
+        if: runner.os != 'Windows'
+        uses: pandoc/actions/setup@v1
         with:
           version: 3.6.4
+
+      # pandoc/actions/setup unpacks with unzip, which Git Bash on Windows does not have.
+      - name: Pandoc (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: choco install pandoc --version 3.6.4 -y --no-progress
 
       - name: XeLaTeX, Noto Serif і Poppler (Ubuntu)
         if: runner.os == 'Linux'
