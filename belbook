@@ -86,20 +86,30 @@ def select_chapters(book, chapter_id):
     raise ValueError(f"Невядомая глава: {chapter_id}")
 
 
+def pdf_text(pdf, first=None, last=None, layout=True):
+    """The text of a PDF's pages, one string a page. The only place that runs pdftotext: it says the encoding
+    both ways, since pdftotext's default and Python's are the system's own (Latin-1 and cp1252 on Windows),
+    which drop every Cyrillic letter."""
+    command = ["pdftotext", "-enc", "UTF-8", *(["-layout"] if layout else [])]
+    if first is not None:
+        command += ["-f", str(first)]
+    if last is not None:
+        command += ["-l", str(last)]
+    pages = subprocess.check_output([*command, str(pdf), "-"], text=True, encoding="utf-8").split("\f")
+    if pages[-1] == "":
+        pages.pop()
+    return pages
+
+
 def extract(root, book, args):
     if not args.pdf and "pdf" not in book:
         raise ValueError("Пазнач арыгінал: --pdf шлях/да/кнігі.pdf.")
     pdf = args.pdf or root / book["pdf"]
     destination = args.output or root / "source" / "ocr"
-    command = ["pdftotext", "-layout", "-enc", "UTF-8"]
     first, last = 1, None
     if args.chapter:
         first, last = select_chapters(book, args.chapter)[0]["pdf_pages"]
-        command += ["-f", str(first), "-l", str(last)]
-    result = subprocess.check_output([*command, str(pdf), "-"], text=True)
-    pages = result.split("\f")
-    if pages[-1] == "":
-        pages.pop()
+    pages = pdf_text(pdf, first, last)
     if not pages or (last is not None and len(pages) != last - first + 1):
         raise ValueError("У PDF менш старонак, чым запытана.")
     with pdf.open("rb") as stream:
@@ -1073,10 +1083,7 @@ def restore_pages(root, pdf):
 
 def read_pdf(path, folder, chapters):
     """Text from the text layer by page; a page with none becomes an image the model reads."""
-    pages = subprocess.check_output(["pdftotext", "-layout", "-enc", "UTF-8", str(path), "-"],
-                                    text=True, encoding="utf-8").split("\f")
-    if pages and not pages[-1].strip():
-        pages.pop()
+    pages = pdf_text(path)
     paragraphs = []
     for number, text in enumerate(pages, 1):
         if text.strip():
