@@ -102,7 +102,7 @@ class ImageDescriptions(unittest.TestCase):
             source.write_text("Text.\n\n![A swallow flies to a round window](swallow.png)\n\nMore text.\n",
                               encoding="utf-8")
             html = subprocess.run([*belbook.pandoc_base(Path(tmp), source), "--to=html"],
-                                  check=True, capture_output=True, text=True).stdout
+                                  check=True, capture_output=True, text=True, encoding="utf-8").stdout
         self.assertNotIn("figcaption", html)
         self.assertIn('alt="A swallow flies to a round window"', html)
 
@@ -369,6 +369,18 @@ def tall_png(path, width=300, height=1200):
                      + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 
 
+@unittest.skipUnless(shutil.which("pdftotext"), "Poppler is not installed")
+class PdfText(unittest.TestCase):
+    """A PDF's text is read whole, Cyrillic included, whatever pdftotext writes by default on this system."""
+
+    def test_the_example_reads_in_belarusian(self):
+        example = next((PATH.parent / "translated-books" / "tshemerinsky-motele").glob("*.pdf"))
+        cover, title = belbook.pdf_text(example, first=1, last=2)
+        self.assertEqual(cover.strip(), "")
+        self.assertIn("Нейрапераклад", title)
+        self.assertIn("Хаім Чамярынскі", title)
+
+
 @unittest.skipUnless(shutil.which("xelatex") and shutil.which("pdftotext"), "XeLaTeX or Poppler is not installed")
 class PdfPages(unittest.TestCase):
     def build(self, front, **fields):
@@ -381,8 +393,7 @@ class PdfPages(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             belbook.build(root, book, Args(chapter=None, through=None, output=None, formats="pdf"))
         pdf = next((root / "dist").glob("*.pdf"))
-        return subprocess.run(["pdftotext", "-layout", pdf.name, "-"], cwd=pdf.parent, check=True,
-                              capture_output=True, text=True).stdout.split("\f")[:-1]
+        return belbook.pdf_text(pdf)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -398,7 +409,7 @@ class PdfPages(unittest.TestCase):
                            "(assets/tall.png)\n\nТэкст казкі.\n")
         pdf = next((Path(self.tmp.name) / "dist").glob("*.pdf"))
         listed = subprocess.run(["pdfimages", "-list", pdf.name], cwd=pdf.parent, check=True,
-                                capture_output=True, text=True).stdout.splitlines()[2:]
+                                capture_output=True, text=True, encoding="utf-8").stdout.splitlines()[2:]
         with_images = {int(line.split()[0]) for line in listed}
         # A page with neither an image nor words beyond its number is a page the reader turns for nothing.
         empty = [number for number, page in enumerate(pages, 1)
@@ -438,13 +449,11 @@ class Cover(unittest.TestCase):
     def pdf_images(self):
         pdf = self.built(".pdf")
         listed = subprocess.run(["pdfimages", "-list", pdf.name], cwd=pdf.parent, check=True,
-                                capture_output=True, text=True).stdout.splitlines()[2:]
+                                capture_output=True, text=True, encoding="utf-8").stdout.splitlines()[2:]
         return [line.split() for line in listed]
 
     def first_page(self):
-        pdf = self.built(".pdf")
-        return subprocess.run(["pdftotext", "-f", "1", "-l", "1", pdf.name, "-"], cwd=pdf.parent, check=True,
-                              capture_output=True, text=True).stdout
+        return belbook.pdf_text(self.built(".pdf"), first=1, last=1, layout=False)[0]
 
     def test_the_cover_in_book_json_is_in_the_files_after_a_chapter(self):
         self.build(release={"filename": "Kniha", "cover": "assets/wide.png"})
@@ -732,7 +741,7 @@ class NewBook(unittest.TestCase):
         self.assertTrue(all(len((folder / part["source"]).read_text(encoding="utf-8")) <= belbook.PART_CHARS * 1.1
                             for part in parts))
 
-    @unittest.skipUnless(shutil.which("pdftotext") and shutil.which("pdftoppm"), "poppler is not installed")
+    @unittest.skipUnless(shutil.which("pdftotext") and shutil.which("pdftoppm"), "Poppler is not installed")
     def test_pdf_text_layer_and_a_page_to_read_from_its_image(self):
         pages = [f"Chapter 1\n{PARAGRAPH}", "", f"Chapter 2\n{PARAGRAPH}"]
         folder, book = self.new("town.pdf", lambda p: minimal_pdf(p, pages), chapters="1-2,3")
@@ -742,6 +751,7 @@ class NewBook(unittest.TestCase):
         self.assertIn("<!-- read-page: source/pages/pdf-0002.png -->", source)
         self.assertTrue((folder / "source" / "pages" / "pdf-0002.png").exists())
 
+    @unittest.skipUnless(shutil.which("pdftotext") and shutil.which("pdftoppm"), "Poppler is not installed")
     def test_pages_to_read_come_back_from_the_original_in_a_new_chat(self):
         # The state never carries page images; the original attached again gives them back.
         pages = [f"Chapter 1\n{PARAGRAPH}", ""]
