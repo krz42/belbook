@@ -602,6 +602,7 @@ class OnlyBuild(unittest.TestCase):
         for word in ("ерапераклад", "ранслат", "trl", "<!--"):
             self.assertNotIn(word, edition)
         self.assertNotIn("ераклад", said + self.status(folder))
+        self.assertIn('title: "Возера"', edition)
         self.assertNotIn("model", self.status(folder))
         self.assertNotIn("author.be", self.status(folder))
 

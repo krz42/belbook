@@ -1,8 +1,8 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "belbook",
-  "version": "1.3.0",
-  "description": "Пераклад кнігі на беларускую главу за главой: пасля кожнай главы кніга ў MD, EPUB і PDF і стан, з якім можна працягнуць.",
+  "version": "1.4.0",
+  "description": "Кніга з чаго заўгодна: скан, EPUB, спасылка. Не па-беларуску — пераклад главу за главой, па-беларуску — ахайныя MD, EPUB і PDF.",
   "author": {
     "name": "belbook"
   },

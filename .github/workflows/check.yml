@@ -105,6 +105,24 @@ jobs:
           for ext in md epub pdf; do test -s "$book/dist/$name.$ext"; done
           cmp "$book/dist/$name.md" "$book/$name.md"
 
+      # The way people install it: the skills alone, copied into an empty folder without the repository.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Скілы, усталяваныя праз npx, збіраюць кнігу
+        env:
+          DISABLE_TELEMETRY: 1
+        run: |
+          mkdir "$RUNNER_TEMP/clean" && cd "$RUNNER_TEMP/clean"
+          npx --yes skills@1.13.1 add "$GITHUB_WORKSPACE" --skill '*' --agent codex claude-code --copy --yes
+          test "$(ls -d .agents/skills/belbook* | wc -l)" -eq 9
+          test "$(ls -d .claude/skills/belbook* | wc -l)" -eq 9
+          printf '# Возера\n\nВецер гнаў па возеры дробную хвалю, і рыбакі ўжо вярталіся дадому з уловам.\n' > voziera.md
+          python .agents/skills/belbook/belbook new voziera.md
+          python .agents/skills/belbook/belbook --book translated-books/voziera build
+          for ext in md epub pdf; do test -s "translated-books/voziera/dist/voziera.$ext"; done
+
       - uses: actions/upload-artifact@v4
         with:
           name: motele-${{ matrix.os }}

@@ -1805,6 +1805,9 @@ def new_book(location, into, lang=None, book_id=None, chapters=None, force=False
         shutil.copyfile(path, original / path.name)
         for section in sections:
             section["paragraphs"] = [(signs_to_markdown(p), page) for p, page in section["paragraphs"]]
+        # A book of one text is called by its heading when the file does not say its title.
+        titled = [section["title"] for section in sections if section["paragraphs"]]
+        title = (meta.get("original_title") or (titled[0] if len(titled) == 1 and not paged else "")) or ""
         entries = []
         number = 0
         for section in sections:
@@ -1826,7 +1829,7 @@ def new_book(location, into, lang=None, book_id=None, chapters=None, force=False
                 if pages:
                     entry["pdf_pages"] = [pages[0], pages[-1]]
                 entries.append(entry)
-        book = {"id": book_id, "title": "", "original_title": meta.get("original_title") or "",
+        book = {"id": book_id, "title": "", "original_title": title,
                 "author": {"name": meta.get("author") or "", "be": "", "file_as": ""},
                 "original_lang": lang, "work": work, "model": "", "input": f"original/{path.name}",
                 "mode": "auto", "formats": list(FORMAT_TOOLS), "chapters": entries}
