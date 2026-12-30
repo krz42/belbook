@@ -2,11 +2,14 @@
 """belbook рыхтуе кнігу з файла ці спасылкі, правярае яе тэкст або пераклад на беларускую і збірае MD, EPUB і PDF."""
 
 import argparse
+import base64
+import binascii
 from concurrent.futures import ThreadPoolExecutor
 import errno
 import hashlib
 from html import escape, unescape
 from html.parser import HTMLParser
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -41,6 +44,7 @@ NOTE = re.compile(r"\[\^([^\]\n]+)\]")
 NOTE_DEF = re.compile(r"^\[\^([^\]\n]+)\]:", re.M)
 HE_VOWELS = re.compile(r"[\u0591-\u05bd\u05bf\u05c1\u05c2\u05c4\u05c5\u05c7]")
 BIDI = re.compile(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+CONTROL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufffe\uffff]")
 LANG = re.compile(r"[a-z]{2,3}(?:-[a-z]+)*")
 QID = re.compile(r"Q[1-9][0-9]*")
 IMAGE = re.compile(r"!\[(?P<alt>[^\]]*)\]\((?P<path>[^)\s]+)[^)]*\)")
@@ -118,7 +122,10 @@ def text_language(text):
     def share(chars):
         return sum(char in chars for char in letters) / len(letters)
 
-    if share("абвгдеёжзійклмнопрстуўфхцчшыьэюяищъїєґѣѳѵ") > 0.9:
+    known = "абвгдеёжзійклмнопрстуўфхцчшыьэюяищъїєґѣѳѵ"
+    if sum("\u0400" <= char <= "\u052f" and char not in known for char in letters) / len(letters) > 0.003:
+        return None  # ө, ү, ә, ј… are letters of other languages
+    if share(known) > 0.9:
         if share("ищъ") < 0.01 and share("і") > 0.02 and share("ыўэ") > 0.01:
             return "be"
         if share("їєґ") > 0.002 and share("ы") < 0.002:
@@ -196,8 +203,10 @@ def page_texts(original, first=1, last=None):
         return pdf_text(original, first, last)
     last = min(last or 10 ** 6, int(run_djvu(["djvused", str(original), "-e", "n"])))
     with ThreadPoolExecutor(os.cpu_count()) as pool:
-        return list(pool.map(lambda number: run_djvu(["djvutxt", f"--page={number}", str(original)]).strip("\f\n"),
-                             range(first, last + 1)))
+        texts = pool.map(lambda number: run_djvu(["djvutxt", f"--page={number}", str(original)]),
+                         range(first, last + 1))
+        # DjVu ends a paragraph, a region and a column with signs of its own.
+        return [re.sub("[\x0b\x1d\x1f]", "\n\n", text).strip("\f\n") for text in texts]
 
 
 def extract(root, book, args):
@@ -221,9 +230,12 @@ def extract(root, book, args):
     else:
         index = {}
     destination.mkdir(parents=True, exist_ok=True)
+    # A page still to be read from its picture has no text layer, or one that is no good (`new --from-images`).
+    unread = {int(re.search(r"(\d+)\.", name)[1]) for source in (root / "source").glob("*.md")
+              for name in READ_PAGE.findall(source.read_text(encoding="utf-8")) if re.search(r"\d+\.", name)}
     for number, content in enumerate(pages, first):
         method = "text-layer"
-        if not content.strip() and args.ocr_lang:
+        if (not content.strip() or number in unread) and args.ocr_lang:
             image = page_picture(pdf, number, "png", OCR_PIXELS)
             content = subprocess.check_output(["tesseract", "stdin", "stdout", "-l", args.ocr_lang],
                                               input=image).decode("utf-8")
@@ -456,7 +468,8 @@ def check_chapter(root, book, chapter, glossary):
         errors.append(f"Тэкст зноскі [^{label}] паўтараецца.")
     for label in sorted(references ^ set(definitions)):
         errors.append(f"Няпоўная зноска: {label}.")
-    for label in chapter.get("original_notes", []):
+    kept = NOTE_DEF.findall("\n".join(source_blocks.values())) if translating else []
+    for label in dict.fromkeys([*chapter.get("original_notes", []), *kept]):
         if label not in references.intersection(definitions):
             errors.append(f"Прапушчаная зноска арыгінала: {label}.")
     for number, line in enumerate(target.splitlines(), 1):
@@ -683,6 +696,8 @@ def build(root, book, args):
         title = shown_title(book, chapters[-1])
         if edition_lang(book) != "be":
             scope = f"1–{len(chapters)} / {len(book['chapters'])}"
+        elif not title:
+            scope = f"Главы 1–{len(chapters)} з {len(book['chapters'])}"
         elif is_translation(book):
             scope = f"Пераклад да главы «{title}» уключна"
         else:
@@ -928,6 +943,8 @@ def gif_to_png(data):
                 continue
         if code == reset + 1:
             break
+        if last is None and code >= len(codes):
+            raise ValueError("GIF")
         word = codes[code] if code < len(codes) else last + last[:1]
         pixels += word
         if last is not None and len(codes) < 4096:
@@ -1074,6 +1091,7 @@ ARCHIVES = {".zip"}
 # Signs the reader leaves in a paragraph until it is Markdown: private characters no text has, so that escaping
 # the text's own `*` and `[` cannot touch them.
 EM, EM_END, STRONG, STRONG_END, BREAK, LINK, LINK_END = map(chr, range(0xE010, 0xE017))
+SUPERSCRIPT = str.maketrans("0123456789+-−", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁻")
 INLINE = {"i": (EM, EM_END), "em": (EM, EM_END), "b": (STRONG, STRONG_END), "strong": (STRONG, STRONG_END)}
 # What a link to a note, or back from one, consists of: a number, a sign or an arrow.
 NOTE_LINK = re.compile(r"[\[({]?\s*(?:\d{1,4}|[*†‡§]{1,4}|[a-zа-яіў]|[↩↑⇑←^]\ufe0e?)\s*[\])}]?\.?", re.I)
@@ -1104,11 +1122,11 @@ class TextFromHtml(HTMLParser):
     """
 
     BLOCKS = {"p", "div", "li", "blockquote", "h1", "h2", "h3", "h4", "h5", "h6", "tr", "section", "aside", "article",
-              "dt", "dd", "hr", "figcaption"}
-    CONTAINERS = BLOCKS - {"hr"} | {"body", "main", "table", "tbody", "td", "ul", "ol", "header", "figure", "form"}
+              "dt", "dd", "hr", "figcaption", "caption", "center", "address", "pre"}
+    CONTAINERS = BLOCKS - {"hr"} | {"body", "main", "table", "tbody", "td", "ul", "ol", "dl", "header", "figure", "form"}
     # Parts of a page that may hold a whole text; `article` chooses among them.
-    PARTS = {"body", "main", "article", "section", "div", "table", "tbody", "tr", "td", "form"}
-    SKIPPED = {"script", "style", "nav", "head"}
+    PARTS = {"body", "main", "article", "section", "div", "center", "table", "tbody", "tr", "td", "form"}
+    SKIPPED = {"script", "style", "nav"}
     NOTE_TYPES = {"footnote", "endnote", "rearnote", "note", "doc-footnote", "doc-endnote"}
 
     def __init__(self, web=False):
@@ -1120,7 +1138,8 @@ class TextFromHtml(HTMLParser):
         self.lang = None
         # Project Gutenberg's licence wraps the book in its own element; it is the archive's text, not the book's.
         self.boilerplate = None
-        self.links = 0
+        self.links = 0  # how deep the elements were open where a link began; an unclosed link ends with them
+        self.head, self.quoted, self.raised, self.pre = False, 0, 0, 0
         self.open, self.count, self.inline, self.own = [], 0, [], 0
         self.starts, self.inside = set(), set()  # ids before a paragraph's first word, and after it
         self.references, self.link = [], None
@@ -1141,10 +1160,10 @@ class TextFromHtml(HTMLParser):
                              "inside": self.inside, "note": any(note for *_, note in self.open)})
 
     def flush(self):
-        for sign in reversed(self.inline):
-            self.current.append(INLINE[sign][1])
+        styles = list(dict.fromkeys(INLINE[tag] for tag in self.inline))
+        self.current += [off for _, off in reversed(styles)]
         text = "".join(self.current)
-        self.current = [INLINE[sign][0] for sign in self.inline]
+        self.current = [on for on, _ in styles]
         if self.heading:
             text = re.sub(f"[{EM}-{BREAK}]", " ", text)
         paragraphs = []
@@ -1160,10 +1179,20 @@ class TextFromHtml(HTMLParser):
         if paragraphs:
             self.own = 0
 
+    @staticmethod
+    def preformatted(text):
+        """Text typed line by line: an empty line or an indent starts a paragraph, short lines are verse."""
+        if re.fullmatch(r"\n\s*", text):
+            return BREAK * 2
+        lines = text.split("\n")
+        return (BREAK if max(map(len, lines)) <= 55 else " ").join(lines)
+
     def close_to(self, tag):
         if any(name == tag for name, *_ in self.open):
             while self.open.pop()[0] != tag:
                 pass
+        if self.links > len(self.open) + 1:
+            self.links, self.link = 0, None
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
@@ -1176,7 +1205,14 @@ class TextFromHtml(HTMLParser):
             self.flush()
             self.boilerplate = [tag, 1]
             return
-        if tag in self.skipped:
+        if tag == "head":
+            self.head = True
+        elif tag == "body" or tag in self.BLOCKS:  # HTML may leave <head> open
+            self.head = False
+        self.quoted += tag == "blockquote"
+        self.raised += tag == "sup"
+        self.pre += tag == "pre"
+        if tag in self.skipped and not (tag == "footer" and self.quoted):
             self.skip += 1
         if tag in ("img", "image") and not self.skip:
             source = attrs.get("src") or attrs.get("xlink:href") or attrs.get("href") or ""
@@ -1209,11 +1245,15 @@ class TextFromHtml(HTMLParser):
             (self.starts if blank else self.inside).update(
                 {attrs.get("id"), attrs.get("name") if tag == "a" else None} - {None})
         if tag in INLINE and not self.skip:
+            if INLINE[tag] not in [INLINE[name] for name in self.inline]:
+                self.current.append(INLINE[tag][0])
             self.inline.append(tag)
-            self.current.append(INLINE[tag][0])
+        if tag == "a" and self.links:
+            self.handle_endtag("a")
         if tag == "a" and attrs.get("href"):
-            self.links += 1
-            self.link = (len(self.current), attrs["href"], "noteref" in f"{attrs.get('epub:type')} {attrs.get('role')}")
+            self.links = len(self.open) + 1
+            self.link = [len(self.current), attrs["href"],
+                         "noteref" in f"{attrs.get('epub:type')} {attrs.get('role')}", False]
 
     def handle_endtag(self, tag):
         if self.boilerplate:
@@ -1222,16 +1262,26 @@ class TextFromHtml(HTMLParser):
                 if not self.boilerplate[1]:
                     self.boilerplate = None
             return
-        if tag in self.skipped:
+        if tag in self.skipped and not (tag == "footer" and self.quoted):
             self.skip = max(0, self.skip - 1)
+        self.head = self.head and tag != "head"
+        self.quoted = max(0, self.quoted - (tag == "blockquote"))
+        self.raised = max(0, self.raised - (tag == "sup"))
+        self.pre = max(0, self.pre - (tag == "pre"))
         if tag == "a" and self.links:
-            self.links -= 1
-            start, href, is_note = self.link or (len(self.current), "", False)
+            self.links = 0
+            start, href, is_note, raised = self.link or (len(self.current), "", False, False)
             text = "".join(self.current[start:])
             shown = re.sub(f"[{EM}-{LINK_END}]", "", text).strip()
             if "#" in href and shown and (is_note or NOTE_LINK.fullmatch(shown)):
-                self.current[start:] = [LINK, str(len(self.references)), LINK_END]
-                self.references.append((href, shown, is_note))
+                # An unmatched italic or bold sign inside the link belongs to the text around it.
+                signs = re.sub(f"{EM}{EM_END}|{STRONG}{STRONG_END}", "", re.sub(f"[^{EM}-{STRONG_END}]", "", text))
+                before = "".join(self.current[:start]).rstrip(f"{EM}{STRONG}")[-1:]
+                # A note is raised, bracketed, a sign, or stands right after a word; «chapter 7» is a mention.
+                is_note = is_note or self.raised or raised or not re.fullmatch(r"[\w.]+", shown) or \
+                    before and not before.isspace()
+                self.current[start:] = [LINK, str(len(self.references)), LINK_END, signs]
+                self.references.append((href, shown, bool(is_note)))
             self.link = None
         if tag == "title":
             self.in_title = False
@@ -1241,7 +1291,8 @@ class TextFromHtml(HTMLParser):
             self.inline.reverse()
             self.inline.remove(tag)
             self.inline.reverse()
-            self.current.append(INLINE[tag][1])
+            if INLINE[tag] not in [INLINE[name] for name in self.inline]:
+                self.current.append(INLINE[tag][1])
         if tag in self.BLOCKS or tag in self.CONTAINERS:
             self.flush()
             self.starts, self.inside = set(), set()
@@ -1252,7 +1303,13 @@ class TextFromHtml(HTMLParser):
     def handle_data(self, data):
         if self.in_title:
             self.title = (self.title or "") + data.strip()
-        elif not self.skip and not self.boilerplate:
+        elif not self.skip and not self.head and not self.boilerplate:
+            if self.raised and self.link:
+                self.link[3] = True
+            elif self.raised and re.fullmatch(r"[\d+−-]+", data.strip()):
+                data = data.translate(SUPERSCRIPT)
+            if self.pre:
+                data = "".join(self.preformatted(part) for part in re.split(r"(\n\s*\n|\n(?=[ \t]{3,}\S))", data))
             self.current.append(data)
             if not self.links:
                 self.own += len(data.strip())
@@ -1267,6 +1324,7 @@ def parse_html(text, web=False):
 
 
 LINK_SIGN = re.compile(f"{LINK}(\\d+){LINK_END}")
+NOTE_REFERENCE = re.compile(rf"\[{LINK_SIGN.pattern}\]|\({LINK_SIGN.pattern}\)|{LINK_SIGN.pattern}")
 
 
 def attach_notes(pages):
@@ -1299,20 +1357,23 @@ def attach_notes(pages):
 
             def refer(match):
                 nonlocal number
-                href, sign, is_note = parser.references[int(match["link"])]
+                href, sign, is_note = parser.references[int(match[1] or match[2] or match[3])]
                 found = target(name, href)
-                if not found or (page, index) in found or len(found) > 20 or found == inside.get(
+                # Notes follow the text they belong to: a link up the book is a way back, never a note.
+                if not found or found[0] <= (page, index) or len(found) > 20 or found == inside.get(
                         (pages[found[0][0]][0], unquote(href.partition("#")[2]))) or \
-                        not is_note and not record["text"][:match.start()].strip(f"{EM}{STRONG}#[( "):
+                        not record["text"][:match.start()].strip(f"{EM}{STRONG}#[( ") and sign not in "*†‡§":
                     return match[0]
                 note_page = pages[found[0][0]][1]
                 note = [note_page.records[at] for _, at in found]
                 bare = re.escape(sign.strip("[](){}. "))
+                bare = f"(?:{bare}|{bare.translate(SUPERSCRIPT)})"
                 start = re.compile(rf"^([{EM}{STRONG}]*)[\[({{]?\s*{bare}(?!\w)\s*([{EM_END}{STRONG_END}]*)[\])}}]?[.:)]?\s*")
                 first = raw(note_page, note[0]["text"])
                 back = {place for item in note for link in LINK_SIGN.findall(item["text"])
                         for place in target(pages[found[0][0]][0], note_page.references[int(link)][0])}
-                if first.startswith("#") or not (start.match(first) or note[0]["note"] or (page, index) in back):
+                if first.startswith("#") or not note[0]["note"] and not (
+                        is_note and (start.match(first) or (page, index) in back)):
                     return match[0]
                 texts = [LINK_SIGN.sub(lambda m: "" if (page, index) in target(
                     pages[found[0][0]][0], note_page.references[int(m[1])][0])
@@ -1323,10 +1384,9 @@ def attach_notes(pages):
                 moved.update(found)
                 return f"[^n{number}]"
 
-            text = re.sub(rf"\[{LINK}(?P<link>\d+){LINK_END}\]|\({LINK}(?P<round>\d+){LINK_END}\)"
-                          .replace("(?P<round>", "(?:"), refer, record["text"]) if f"[{LINK}" in record["text"] \
-                else record["text"]
-            record["done"] = re.sub(f"{LINK}(?P<link>\\d+){LINK_END}", refer, text), notes
+            # A note stays as it is: a link in it to another note must not take that one away.
+            text = record["text"] if (page, index) in moved else NOTE_REFERENCE.sub(refer, record["text"])
+            record["done"] = text, notes
     for page, (name, parser) in enumerate(pages):
         kept = []
         for index, record in enumerate(parser.records):
@@ -1378,21 +1438,31 @@ def article(records):
     return chosen
 
 
-def decode_text(data):
-    """Text in UTF-8, or in the encoding old pages and files are in. A few broken bytes are no other encoding."""
-    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
-        return data.decode("utf-16", "replace")
+# What a text that names no encoding and is not UTF-8 is in, by the language given with --lang.
+OLD_ENCODINGS = dict.fromkeys(("pl", "cs", "sk", "hu", "sl", "hr", "ro"), "cp1250") | {"he": "cp1255", "yi": "cp1255"} \
+    | dict.fromkeys(("lt", "lv", "et"), "cp1257") | dict.fromkeys(
+        ("en", "de", "fr", "es", "it", "pt", "nl", "sv", "da", "no", "fi"), "cp1252") | {"el": "cp1253", "tr": "cp1254"}
+
+
+def decode_text(data, lang=None):
+    """Text in UTF-8, or in the encoding old pages and files are in, with `\\n` line ends and no control signs."""
+    named = re.search(rb"""(?:charset|encoding)\s*=\s*["']?([\w-]+)""", data[:4096], re.I)
+    named = named[1].decode() if named else ""
     text = data.decode("utf-8-sig", "replace")
-    if text.count("\ufffd") <= len(text) / 100:
-        return text
-    named = re.search(rb"""charset\s*=\s*["']?([\w-]+)""", data[:4096], re.I)
-    for encoding in ([named[1].decode()] if named else []) + ["cp1251"]:
+    broken = text.count("\ufffd")
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        text = data.decode("utf-16", "replace")
+    elif broken:
         try:
-            if encoding.lower().replace("-", "") != "utf8":
-                return data.decode(encoding, "replace")
+            other = data.decode(named, "replace") if named else ""
         except LookupError:
-            continue
-    return text
+            named, other = "", ""
+        if named.lower().replace("-", "") not in ("", "utf8"):
+            text = other
+        elif broken > len(text) / 100 or not named and lang in OLD_ENCODINGS:
+            # A few broken bytes are no other encoding.
+            text = data.decode(OLD_ENCODINGS.get(lang, "cp1251"), "replace")
+    return CONTROL.sub("", re.sub(r"\r\n?|\x85", "\n", text).replace("\f", "\n\n"))
 
 
 IMAGE_TYPES = ((b"\x89PNG", ".png"), (b"\xff\xd8", ".jpg"), (b"GIF8", ".gif"), (b"%PDF", ".pdf"), (b"RIFF", ".webp"))
@@ -1408,27 +1478,51 @@ def keep_images(paragraphs, fetch, folder, drop=True):
     assets = folder / "assets"
     names = {hashlib.sha256(path.read_bytes()).hexdigest(): path.name
              for path in (assets.iterdir() if assets.is_dir() else ())}
-    kept = []
-    for paragraph in paragraphs:
-        image = IMAGE.fullmatch(paragraph)
-        data = fetch(image["path"]) if image else None
-        if image and data:
-            digest = hashlib.sha256(data).hexdigest()
-            if digest not in names:
-                path = Path(re.sub(r"[^\w.-]+", "-", unquote(re.split(r"[?#]", image["path"])[0].rsplit("/", 1)[-1])))
-                suffix = path.suffix or image_type(data)
-                name, number = f"{path.stem or 'image'}{suffix}", 1
-                while name.lower() in {taken.lower() for taken in names.values()}:
-                    number += 1
-                    name = f"{path.stem}-{number}{suffix}"
-                names[digest] = name
-                (folder / "assets").mkdir(exist_ok=True)
-                (folder / "assets" / name).write_bytes(data)
-            paragraph = f"![{image['alt']}](assets/{names[digest]})"
-        elif image and drop:
-            continue
-        kept.append(paragraph)
-    return kept
+
+    def place(image):
+        source = image["path"]
+        if source.startswith("data:"):
+            try:
+                data = base64.b64decode(unquote(source.partition(",")[2]))
+            except binascii.Error:
+                data = b""
+            source, data = "image", data if len(data) > 300 else b""  # a dot that holds the place of a picture
+        else:
+            data = fetch(source)
+        if not data:
+            return "" if drop else image[0]
+        digest = hashlib.sha256(data).hexdigest()
+        if digest not in names:
+            path = Path(re.sub(r"[^\w.-]+", "-", unquote(re.split(r"[?#]", source)[0].rsplit("/", 1)[-1])))
+            suffix = path.suffix or image_type(data)
+            stem = path.stem[:60] or "image"
+            name, number = f"{stem}{suffix}", 1
+            while name.lower() in {taken.lower() for taken in names.values()}:
+                number += 1
+                name = f"{stem}-{number}{suffix}"
+            names[digest] = name
+            assets.mkdir(exist_ok=True)
+            (assets / name).write_bytes(data)
+        return f"![{image['alt']}](assets/{names[digest]})"
+
+    # In a page an image is a paragraph of its own; Markdown may have it inside one.
+    placed = [IMAGE.sub(place, text) if not drop or IMAGE.fullmatch(text) else text for text in paragraphs]
+    return [text for text in placed if text]
+
+
+def left_out(texts):
+    """Words of the file that did not go into the book are shown: only the reader can tell a menu from a preface."""
+    if texts:
+        print("Па-за тэкстам кнігі засталося:")
+        for text in texts:
+            print("  " + textwrap.shorten(as_text(text), 90, placeholder="…"))
+
+
+def chapter_line(line):
+    """«Глава 3. Дом.» is a heading, «Частка людзей пайшла дадому.» is a sentence."""
+    words = line.split()
+    return CHAPTER_LINE.match(line) and (line.startswith("#") or not line.endswith((".", ",", ";", ":")) or
+                                         len(words) < 4 or re.match(r"[\dIVXLC]+\b", words[1]))
 
 
 def sections_from_paragraphs(paragraphs):
@@ -1436,7 +1530,7 @@ def sections_from_paragraphs(paragraphs):
     sections = []
     for paragraph, page in paragraphs:
         first_line = paragraph.splitlines()[0].strip()
-        if CHAPTER_LINE.match(first_line) or paragraph.startswith("# "):
+        if chapter_line(first_line) or paragraph.startswith("# "):
             sections.append({"title": as_text(first_line), "paragraphs": []})
             if "\n" not in paragraph and not paragraph.startswith("#"):
                 # A chapter line of plain text is the chapter's heading in the translation too.
@@ -1446,7 +1540,7 @@ def sections_from_paragraphs(paragraphs):
         sections[-1]["paragraphs"].append((paragraph, page))
     if len(sections) > 1 and sections[0]["title"] is None and \
             sum(len(text) for text, _ in sections[0]["paragraphs"]) < 300:
-        sections.pop(0)
+        left_out([text for text, _ in sections.pop(0)["paragraphs"]])
     return sections
 
 
@@ -1477,22 +1571,33 @@ def with_their_notes(texts):
             for text in kept] + list(notes.values())
 
 
-def read_markdown(path, folder):
-    texts = keep_images([p for p, _ in plain_paragraphs(decode_text(path.read_bytes()))],
-                        local_file(path.parent), folder, drop=False)
-    texts = with_their_notes(texts)
+def read_markdown(path, folder, lang=None):
+    text, meta = decode_text(path.read_bytes(), lang), {}
+    if head := re.match(r"---\n(.*?)\n(?:---|\.\.\.)\n", text, re.S):
+        text = text[head.end():]
+        for field, key in (("title", "original_title"), ("author", "author"), ("lang", "original_lang")):
+            if found := re.search(rf"^{field}:[ \t]*[\"']?(.+?)[\"']?[ \t]*$", head[1], re.M):
+                meta[key] = found[1]
+    texts = []
+    for paragraph in re.split(r"\n(?:[ \t]*\n)+", text):
+        if texts and re.match(r" {4}|\t", paragraph) and NOTE_DEF.match(texts[-1]):
+            texts[-1] += "\n\n" + paragraph.rstrip()  # a note of several paragraphs
+        elif paragraph.strip():
+            texts.append(paragraph.strip())
+    texts = with_their_notes(keep_images(texts, local_file(path.parent), folder, drop=False))
     paragraphs = [(text, None) for text in texts]
     titles = [p for p, _ in paragraphs if p.startswith("# ")]
     if len(titles) == 1 and any(p.startswith("## ") for p, _ in paragraphs):
         # One `#` is the book's title; its `##` are the chapters.
-        paragraphs = [("# " + p[3:] if p.startswith("## ") else p, page)
-                      for p, page in paragraphs if p != titles[0]]
-        return sections_from_paragraphs(paragraphs), {"original_title": titles[0][2:].strip()}
-    return sections_from_paragraphs(paragraphs), {}
+        title, _, rest = titles[0][2:].partition("\n")
+        paragraphs = [("# " + p[3:] if p.startswith("## ") else p, page) for p, page in
+                      ((rest.strip() if p == titles[0] else p, page) for p, page in paragraphs) if p]
+        meta["original_title"] = title.strip()
+    return sections_from_paragraphs(paragraphs), meta
 
 
-def read_text(path, folder):
-    return sections_from_paragraphs(plain_paragraphs(decode_text(path.read_bytes()))), {}
+def read_text(path, folder, lang=None):
+    return sections_from_paragraphs(plain_paragraphs(decode_text(path.read_bytes(), lang))), {}
 
 
 def linked_file(base):
@@ -1505,15 +1610,15 @@ def linked_file(base):
     return fetch
 
 
-def read_html(path, folder, address=None):
-    parser = parse_html(decode_text(path.read_bytes()), web=True)
+def read_html(path, folder, lang=None, address=None):
+    parser = parse_html(decode_text(path.read_bytes(), lang), web=True)
     attach_notes([("", parser)])
     chosen = article(parser.records)
     kept = {id(record) for record in chosen}
-    if rest := [record["text"] for record in parser.records if id(record) not in kept and record["own"] >= 20]:
-        print("Па-за тэкстам старонкі засталося:")
-        for text in rest:
-            print("  " + textwrap.shorten(as_text(text), 90, placeholder="…"))
+    rest = [record for record in parser.records if id(record) not in kept]
+    left_out([record["text"] for record in rest if record["own"] >= 20])
+    if pictures := sum(bool(IMAGE.fullmatch(record["text"])) for record in rest):
+        print(f"Выяў па-за тэкстам: {pictures}.")
     fetch = linked_file(address) if address else local_file(path.parent)
     paragraphs = keep_images([record["text"] for record in chosen], fetch, folder)
     sections = tidy_levels(sections_from_paragraphs([(p, None) for p in top_heading_is_chapter(paragraphs)]))
@@ -1539,31 +1644,43 @@ def tidy_levels(sections):
     return sections
 
 
-def read_epub(path, folder):
+def tag_attributes(tag):
+    return {name: unescape(one or two) for name, one, two in
+            re.findall(r"""([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')""", tag)}
+
+
+def read_epub(path, folder, lang=None):
     with zipfile.ZipFile(path) as epub:
-        container = epub.read("META-INF/container.xml").decode("utf-8")
-        opf_path = re.search(r'full-path="([^"]+)"', container)[1]
-        opf = epub.read(opf_path).decode("utf-8")
+        container = decode_text(epub.read("META-INF/container.xml"))
+        opf_path = next((attributes["full-path"] for tag in re.findall(r"<[^>]*rootfile\s[^>]*>", container)
+                         if "full-path" in (attributes := tag_attributes(tag))), None)
+        if not opf_path:
+            raise ValueError("EPUB пашкоджаны: у ім не названы файл са зместам кнігі.")
+        opf = decode_text(epub.read(opf_path))
         base = opf_path.rsplit("/", 1)[0] + "/" if "/" in opf_path else ""
-        items = {m["id"]: m for m in (dict(re.findall(r'([\w:-]+)="([^"]*)"', tag))
-                                      for tag in re.findall(r"<item\s[^>]*>", opf))}
+        items = {item.get("id"): item for item in map(tag_attributes, re.findall(r"<(?:\w+:)?item\s[^>]*>", opf))}
         meta = {}
         for field, key in (("title", "original_title"), ("creator", "author"), ("language", "original_lang")):
             if found := re.search(rf"<dc:{field}[^>]*>([^<]+)</dc:{field}>", opf):
                 meta[key] = unescape(found[1]).strip()
         pages = []
-        for idref in re.findall(r'<itemref[^>]*idref="([^"]+)"', opf):
-            item = items.get(idref, {})
+        for reference in re.findall(r"<(?:\w+:)?itemref\s[^>]*>", opf):
+            item = items.get(tag_attributes(reference).get("idref"), {})
             if "nav" in item.get("properties", "") or not item.get("href"):
                 continue
             page = posixpath.normpath(posixpath.join(base, unquote(item["href"])))
-            pages.append((page, parse_html(decode_text(epub.read(page)))))
+            if page not in epub.namelist():
+                print(f"У EPUB няма файла, які ёсць у яго змесце: {page}.")
+                continue
+            pages.append((page, parse_html(decode_text(epub.read(page), lang))))
         attach_notes(pages)
         sections = []
         for page, parser in pages:
             paragraphs = parser.paragraphs
             cover = not sections and paragraphs and all(IMAGE.fullmatch(p) for p in paragraphs)
-            if not paragraphs or not parser.own_text and not cover:
+            plate = not cover and paragraphs and all(IMAGE.fullmatch(p) for p in paragraphs)
+            if not paragraphs or not parser.own_text and not cover and not plate and \
+                    not any(p.startswith("#") for p in paragraphs):
                 # A chapter has text of its own; a page with only an image and «back» enlarges a picture the
                 # text already shows.
                 continue
@@ -1576,13 +1693,17 @@ def read_epub(path, folder):
             if cover:
                 # A cover page before the text is the original's cover, not a chapter; its image stays in assets.
                 continue
+            if plate:
+                shown = {p for section in sections for p, _ in section["paragraphs"]}
+                sections[-1]["paragraphs"] += [(p, None) for p in paragraphs if p not in shown]
+                continue
             heading = next((p for p in paragraphs if p.startswith("#")), None)
             sections.append({"title": as_text(heading) if heading else None,
                              "paragraphs": [(p, None) for p in paragraphs]})
     return tidy_levels(sections), meta
 
 
-def read_docx(path, folder):
+def read_docx(path, folder, lang=None):
     with zipfile.ZipFile(path) as docx:
         document = docx.read("word/document.xml").decode("utf-8")
         core = docx.read("docProps/core.xml").decode("utf-8") if "docProps/core.xml" in docx.namelist() else ""
@@ -1651,8 +1772,9 @@ def read_pdf(path, folder, chapters, from_images=False):
         paragraphs.append((PAGE_IMAGE.format(images[-1]), number))
     ranges = []
     for item in (chapters.split(",") if chapters else []):
-        first, _, last = item.strip().partition("-")
-        ranges.append((int(first), int(last or first)))
+        if not (found := re.fullmatch(r"\s*(\d+)\s*(?:[-–—]\s*(\d+)\s*)?", item)):
+            raise ValueError(f"Незразумелыя старонкі ў --chapters: {item.strip()}. Прыклад: 1-12,13-30.")
+        ranges.append((int(found[1]), int(found[2] or found[1])))
     if not ranges:
         # No chapters given: parts of about fifteen pages, until the model has read the book and gives them.
         ranges = [(start, min(start + 14, len(pages))) for start in range(1, len(pages) + 1, 15)]
@@ -1672,21 +1794,45 @@ def open_url(url):
                           quote(parts.query, safe="/%:@!$&'()*+,;=~?"), ""))
     if parts.scheme not in ("http", "https"):
         raise ValueError(f"Незразумелая спасылка: {url}")
-    with urlopen(Request(address, headers={"User-Agent": USER_AGENT}), timeout=60) as response:
-        return response.read(), response.headers.get_content_type()
+    try:
+        with urlopen(Request(address, headers={"User-Agent": USER_AGENT}), timeout=60) as response:
+            data, kind, charset = response.read(), response.headers.get_content_type(), \
+                response.headers.get_content_charset()
+    except HTTPException as exc:
+        raise URLError(str(exc)) from exc
+    if charset and kind.startswith("text/") and charset.replace("-", "") != "utf8":
+        try:  # the server knows the encoding, and the saved file must say it too
+            data = data.decode(charset, "replace").encode("utf-8-sig")
+        except LookupError:
+            pass
+    return data, kind
+
+
+def file_name(name):
+    """A name every system takes, Windows included."""
+    path = Path(re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "-", name).strip(". ") or "index")
+    return path.stem[:80].rstrip(". ") + (path.suffix if len(path.suffix) < 12 else "")
 
 
 def download(url, folder):
     data, kind = open_url(url)
-    name = Path(unquote(urlsplit(url).path).rstrip("/")).name or "index"
+    name = file_name(unquote(urlsplit(url).path.rstrip("/").rsplit("/", 1)[-1]))
     suffix = {"text/html": ".html", "application/xhtml+xml": ".html", "application/pdf": ".pdf",
               "application/epub+zip": ".epub", "text/plain": ".txt", "application/zip": ".zip",
               "image/vnd.djvu": ".djvu"}.get(kind, "")
-    if suffix and Path(name).suffix.lower() not in READERS | ARCHIVES:
+    # The server's word on the type wins, unless it is a vague one.
+    has = Path(name).suffix.lower()
+    if suffix and not (has in READERS | ARCHIVES if suffix in (".txt", ".zip") else
+                       has == suffix or suffix == ".html" and has in (".htm", ".xhtml")):
         name += suffix
     path = folder / name
     path.write_bytes(data)
     return path
+
+
+# Files that keep their pictures beside them.
+PICTURED = {".html", ".htm", ".xhtml", ".md", ".markdown"}
+PICTURES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"}
 
 
 def from_archive(path, folder):
@@ -1698,10 +1844,21 @@ def from_archive(path, folder):
             raise ValueError("У архіве ZIP няма кнігі: падыходзяць " + READABLE + ".")
         if len(names) > 1:
             raise ValueError(f"У архіве ZIP некалькі файлаў, распакуй яго і дай адзін: {', '.join(names)}.")
-        book = folder / "unpacked" / Path(names[0].replace("\\", "/")).name
-        book.parent.mkdir()
-        book.write_bytes(archive.read(names[0]))
-    return book
+        def unpack_one(name):
+            parts = [file_name(part) for part in name.replace("\\", "/").split("/") if part not in ("", ".", "..")]
+            path = folder.joinpath("unpacked", *parts)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(archive.read(name))
+            return path
+
+        try:
+            if Path(names[0]).suffix.lower() in PICTURED:
+                for name in archive.namelist():
+                    if Path(name).suffix.lower() in PICTURES:
+                        unpack_one(name)
+            return unpack_one(names[0])
+        except RuntimeError as exc:
+            raise ValueError("Архіў ZIP пад паролем: распакуй яго і дай сам файл.") from exc
 
 
 def blocks(paragraphs):
@@ -1751,7 +1908,7 @@ def source_text(paragraphs):
 
 
 # What Markdown would take for a list, a heading, a quote or a table at the start of a line of plain text.
-MARKDOWN_START = re.compile(r"^(?:([-+>#:|=%])|(\(?(?:\d+|[A-Za-z]|[ivxlcdmIVXLCDM]+))([.)])(?=\s))", re.M)
+MARKDOWN_START = re.compile(r"^[ \t]*(?:([-+>#:|=%])|(\(?(?:\d+|[A-Za-z]|[ivxlcdmIVXLCDM]+))([.)])(?=\s))", re.M)
 MARKDOWN_INLINE = re.compile(r"\[\^n\d+\]|[\\`*_\[\]<$^~@]|&(?=#?\w+;)")
 
 
@@ -1760,8 +1917,11 @@ def as_markdown(paragraph):
     if READ_PAGE.match(paragraph) or IMAGE.fullmatch(paragraph) or re.fullmatch(r"\*(?: ?\*){2,}", paragraph):
         return paragraph
     heading, text = re.match(r"(#{1,6} )?(.*)", paragraph, re.S).groups()
+    closing = heading and re.search(r"#+$", text)
     # `[^n1]` is a note made here; every other sign is the text's own.
     text = MARKDOWN_INLINE.sub(lambda m: m[0] if m[0].startswith("[^n") else "\\" + m[0], text)
+    if closing:
+        text = text[:-len(closing[0])] + "\\" + closing[0]
     return (heading or "") + MARKDOWN_START.sub(
         lambda m: f"\\{m[1]}" if m[1] else f"{m[2]}\\{m[3]}", text)
 
@@ -1785,6 +1945,8 @@ def new_book(location, into, lang=None, book_id=None, chapters=None, force=False
         if folder.exists() and not force:
             raise ValueError(f"Кніга ўжо ёсць: {folder}. Каб пачаць нанова, дадай --force.")
         if folder.exists():
+            if path.resolve().is_relative_to(folder.resolve()):  # the original kept in the book itself
+                path = Path(shutil.copy(path, download_to))
             shutil.rmtree(folder)
         (folder / "source").mkdir(parents=True)
         (folder / "chapters").mkdir()
@@ -1794,13 +1956,13 @@ def new_book(location, into, lang=None, book_id=None, chapters=None, force=False
         if paged:
             sections, meta = read_pdf(path, folder, chapters, from_images)
         elif suffix in readers:
-            sections, meta = readers[suffix](path, folder)
+            sections, meta = readers[suffix](path, folder, lang)
         else:
-            sections, meta = read_html(path, folder, address)
+            sections, meta = read_html(path, folder, lang, address)
         if not any(section["paragraphs"] for section in sections):
             raise ValueError("У кнізе не знайшлося тэксту.")
-        text = "\n".join(p for section in sections for p, _ in section["paragraphs"]
-                         if not READ_PAGE.match(p) and not IMAGE.fullmatch(p))
+        text = "\n".join(IMAGE.sub("", p) for section in sections for p, _ in section["paragraphs"]
+                         if not READ_PAGE.match(p))
         lang = language_tag(lang or text_language(text) or meta.get("original_lang"))
         if not lang or not LANG.fullmatch(lang):
             raise ValueError("Пазнач мову арыгінала: --lang (be, he, en, pl…).")
@@ -1815,7 +1977,7 @@ def new_book(location, into, lang=None, book_id=None, chapters=None, force=False
         original.mkdir()
         shutil.copyfile(path, original / path.name)
         for section in sections:
-            section["paragraphs"] = [(signs_to_markdown(p), page) for p, page in section["paragraphs"]]
+            section["paragraphs"] = [(CONTROL.sub("", signs_to_markdown(p)), page) for p, page in section["paragraphs"]]
         # A book of one text is called by its heading when the file does not say its title.
         titled = [section["title"] for section in sections if section["paragraphs"]]
         title = (meta.get("original_title") or (titled[0] if len(titled) == 1 and not paged else "")) or ""
@@ -1887,7 +2049,7 @@ def book_status(root, book):
         wanted = [mark[1] for mark, _ in units(source_text_, SOURCE_MARK)]
         target = edition_text(root, book, chapter)
         have = {mark[1] for mark, body in units(target.read_text(encoding="utf-8"), edition_mark(book))
-                if NOTE_DEF.split(body, maxsplit=1)[0].strip() and not READ_PAGE.search(body)
+                if (NOTE_DEF.split(body, maxsplit=1)[0] if translating else body).strip() and not READ_PAGE.search(body)
                 } if target.exists() else set()
         left = [block for block in wanted if block not in have] if wanted else ([] if have else ["*"])
         to_read += READ_PAGE.findall(source_text_)
@@ -1896,7 +2058,7 @@ def book_status(root, book):
                     if block in recorded and recorded[block] != digest]
         done += not left
         chapters.append({"id": chapter["id"], "left": left})
-    missing = [name for name, value in (("title", shown_title(book, book)),
+    missing = [name for name, value in (("title" if translating else "original_title", shown_title(book, book)),
                                         ("author.name", book["author"].get("name")),
                                         ("author.be", book["author"].get("be") or not translating),
                                         ("author.file_as", book["author"].get("file_as")),

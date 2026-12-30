@@ -8,6 +8,7 @@ import importlib.util
 import os
 from pathlib import Path
 import re
+import random
 import shutil
 import subprocess
 import sys
@@ -538,6 +539,9 @@ TEXTS = {
 class LanguageOfTheText(unittest.TestCase):
     """The language is read from the text itself; a file's tag is often missing or wrong."""
 
+    def test_languages_with_letters_of_their_own_are_not_taken_for_russian(self):
+        self.assertIsNone(belbook.text_language("Бардык адамдар өз беделинде жана укуктарында эркин жана тең укуктуу"))
+
     def test_belarusian_in_any_spelling_and_its_neighbours(self):
         for name, text in TEXTS.items():
             with self.subTest(name):
@@ -1014,7 +1018,70 @@ class AnyInput(unittest.TestCase):
         text = self.epub(f'<p><a href="#c1">1</a></p><p>Гл. <a href="#c1">2</a></p><h2 id="c1">1</h2><p>{LONG}</p>')
         self.assertNotIn("[^", text)
 
+    def test_no_word_is_lost_or_moved_by_links_between_paragraphs(self):
+        cases = {
+            "the way back leads to the paragraph": f'<p id="r1">ЦЕЛА {LONG}<a href="#f1">1</a></p><p>{LONG}</p>'
+                                                   '<p id="f1">1. ЗНОСКА <a href="#r1">↩</a></p>',
+            "the way back leads to the chapter": f'<div id="t"><p>ЦЕЛА {LONG}<a href="#f1">1</a></p><p>{LONG}</p></div>'
+                                                 '<p id="f1">1. ЗНОСКА <a href="#t">↑</a></p>',
+            "a note opens the paragraph": f'<p><a id="r1" href="#f1">*</a> ЦЕЛА {LONG}</p>'
+                                          '<p id="f1">ЗНОСКА <a href="#r1">*</a></p>',
+            "both kinds of brackets": f'<p>ЦЕЛА [<a href="#f1">1</a>] і (<a href="#f2">2</a>) {LONG}</p>'
+                                      '<p id="f1">1. ЗНОСКА</p><p id="f2">2. Другая</p>',
+        }
+        for name, body in cases.items():
+            with self.subTest(name):
+                text = self.epub("<h1>Глава</h1>" + body)
+                self.assertEqual((text.count("ЦЕЛА"), text.count("ЗНОСКА")), (1, 1))
+                self.assertIn("[^n1]: ЗНОСКА", text)
+                self.assertEqual(self.checked(), 0)
+
+    def test_a_mention_of_a_numbered_paragraph_is_no_note(self):
+        text = self.epub(f'<h1>Г</h1><p id="p5">5. ПЯТЫ {LONG} гл. <a href="#p7">7</a> далей</p><p>6. ШОСТЫ</p>'
+                         '<p id="p7">7. СЁМЫ, гл. <a href="#p5">5</a></p>')
+        self.assertNotIn("[^", text)
+        self.assertEqual(sorted(re.findall("ПЯТЫ|ШОСТЫ|СЁМЫ", text)), ["ПЯТЫ", "СЁМЫ", "ШОСТЫ"])
+
+    def test_a_note_that_mentions_another_note(self):
+        text = self.epub(f'<h1>Г</h1><p>{LONG}<sup><a href="#f1">1</a></sup></p>'
+                         '<p id="f1">1. Гл.<a href="#f2">2</a></p><p id="f2">2. ЗНОСКАДВА</p>')
+        self.assertIn("ЗНОСКАДВА", text)
+
+    def test_every_word_of_a_random_page_is_in_the_book(self):
+        chance = random.Random(14)
+        for _ in range(120):
+            words = [f"сл{n}ў" for n in range(200)]
+            left = iter(words)
+
+            def piece(depth):
+                kind = chance.choice(["p", "p", "p", "div", "dd", "li", "center", "blockquote", "link", "pre", "open"])
+                if kind in ("div", "blockquote") and depth < 4:
+                    return f"<{kind}>" + "".join(piece(depth + 1) for _ in range(chance.randint(1, 4))) + f"</{kind}>"
+                some = " ".join(word for word, _ in zip(left, range(chance.randint(1, 6))))
+                if kind == "open":
+                    return f'<p><a href="x.html">{some}</p>'
+                if kind == "link":
+                    return f'<p id="i{chance.randint(1, 9)}">{some}<a href="#i{chance.randint(1, 9)}">{chance.randint(1, 9)}</a>'
+                return f"<{kind}>{some}" + (f"</{kind}>" if chance.random() < 0.7 else "")
+
+            body = "".join(piece(0) for _ in range(40))
+            parser = belbook.parse_html(f"<title>T</title><body>{body}")
+            belbook.attach_notes([("", parser)])
+            found = re.findall(r"сл\d+ў", "\n".join(parser.paragraphs))
+            self.assertEqual(set(found), set(re.findall(r"сл\d+ў", body)), body)
+
     # The look of the text
+
+    def test_signs_that_carry_meaning(self):
+        text = self.epub(f"<h1>Мова C #</h1><p>{LONG} 10<sup>5</sup> м<sup>2</sup> <b><strong>тлуста</strong></b> "
+                         "<i><em>курсіў</em></i></p><center>Янка Купала</center><center>Паўлінка</center>")
+        for words in ("# Мова C \\#\n", "10⁵ м²", " **тлуста** *курсіў*", "Янка Купала\n\nПаўлінка"):
+            self.assertIn(words, text)
+
+    def test_text_typed_line_by_line(self):
+        text = self.epub(f"<h1>Г</h1><pre>Мой родны кут,\nяк ты мне мілы!\n\n{TEXTS['be']}\n{TEXTS['be']}\n    Новы абзац</pre>")
+        self.assertIn("Мой родны кут,\\\nяк ты мне мілы!\n\n", text)
+        self.assertIn(f"{TEXTS['be']} {TEXTS['be']}\n\nНовы абзац", text)
 
     def test_italics_verse_and_line_breaks(self):
         text = self.epub(f"<h1>Верш<br/>першы</h1><p>{LONG} <i>Ціха. </i>Стала <b><i></i></b>так.</p>"
@@ -1054,7 +1121,8 @@ class AnyInput(unittest.TestCase):
             response = mock.MagicMock()
             response.__enter__.return_value = response
             response.read.return_value = data
-            response.headers.get_content_type.return_value = kind
+            response.headers = email.message.Message()
+            response.headers["Content-Type"] = kind
             response.geturl.return_value = request.full_url
             return response
 
@@ -1095,6 +1163,30 @@ class AnyInput(unittest.TestCase):
                                           + f"<p>{LONG}</p>" * 40 + "</div></body>", encoding="utf-8")
         self.assertIn("Прадмова", self.new(self.root / "k.html"))
 
+    def test_html_that_leaves_its_tags_open(self):
+        for body in ("<dl>" + "".join(f"<dd>АБЗАЦ{n}. {LONG}" for n in range(20)) + "</dl>",
+                     "".join(f"<div class=ch><h2>Глава {n}</h2><p>АБЗАЦ{n}. {LONG}{LONG}" for n in range(20)),
+                     "".join(f'<p>АБЗАЦ{n}. {LONG}' + '<a href="x.html">гл.</p>' * (n == 1) for n in range(20))):
+            (self.root / "k.html").write_text(f"<html><head><title>T</title><body><h1>Н</h1>{body}", encoding="utf-8")
+            text = self.new(self.root / "k.html")
+            self.assertEqual(len(set(re.findall(r"АБЗАЦ\d+", text))), 20)
+
+    def test_what_is_left_out_is_shown(self):
+        (self.root / "k.html").write_text(f"<body><div><img src=a.png><p>Прысвячаю сваёй любай маці.</p></div><div><h1>Н</h1>"
+                                          f"<p>{LONG}{LONG}</p><p>{LONG}{LONG}</p></div></body>", encoding="utf-8")
+        text = self.new(self.root / "k.html") + self.said.getvalue()
+        self.assertIn("Прысвячаю сваёй любай маці.", text)
+        self.assertIn("Выяў па-за тэкстам: 1", text)
+        (self.root / "k.txt").write_text(f"Прысвячаю маці\n\nРаздзел 1\n\n{LONG}", encoding="utf-8")
+        self.assertIn("Прысвячаю маці", self.new(self.root / "k.txt") + self.said.getvalue())
+
+    def test_the_type_of_a_link_is_the_servers(self):
+        page = self.page(f"<div><h1>Кніга</h1><p>{LONG}</p></div>", "iso-8859-5", "")
+        self.link("https://example.org/wiki/File:Kniha.pdf",
+                  {"https://example.org/wiki/File:Kniha.pdf": ("text/html; charset=iso-8859-5", page)})
+        self.assertEqual(self.book["input"], "original/File-Kniha.pdf.html")
+        self.assertEqual(self.book["original_lang"], "be")
+
     def test_a_cyrillic_address(self):
         self.link("https://be.example.org/wiki/Моталь?a=1", {
             "https://be.example.org/wiki/%D0%9C%D0%BE%D1%82%D0%B0%D0%BB%D1%8C?a=1":
@@ -1112,7 +1204,75 @@ class AnyInput(unittest.TestCase):
         (self.root / "k.txt").write_bytes(LONG.encode("utf-8") + b"\xd0 " + LONG.encode("utf-8"))
         self.assertIn(TEXTS["be"], self.new(self.root / "k.txt"))
 
+    def test_the_language_given_settles_an_old_encoding(self):
+        (self.root / "k.txt").write_bytes(("Zażółć gęślą jaźń. " * 20).encode("cp1250"))
+        self.assertIn("Zażółć gęślą jaźń", self.new(self.root / "k.txt", lang="pl"))
+        (self.root / "k.html").write_bytes(('<?xml version="1.0" encoding="iso-8859-2"?><html><body><h1>Rozdział</h1><p>'
+                                            + "Zażółć gęślą jaźń. " * 20 + "</p></body></html>").encode("iso-8859-2"))
+        self.assertIn("Zażółć gęślą jaźń", self.new(self.root / "k.html"))
+        self.assertEqual(self.book["original_lang"], "pl")
+
+    def test_windows_line_ends_and_control_signs(self):
+        (self.root / "k.txt").write_bytes(LONG.encode() + "\r\nдругі радок\x01\r\n\r\nНовы абзац".encode())
+        text = self.new(self.root / "k.txt")
+        self.assertIn(f"{LONG}\nдругі радок\n\nНовы абзац", text)
+
+    # Markdown
+
+    def test_markdown_keeps_its_head_notes_images_and_first_line(self):
+        (self.root / "p.png").write_bytes(PNG)
+        dot = "data:image/png;base64," + base64.b64encode(PNG).decode()
+        (self.root / "k.md").write_text(
+            f"---\ntitle: \"Возера\"\nauthor: Янка\n---\n\n# Кніга\nПЕРШЫ РАДОК {LONG}\n\n## Адзін\n\n"
+            f"Тэкст ![а](p.png) далей[^1].\n\n[^1]: Зноска.\n\n    Яе другі абзац.\n\n## Два\n\n{LONG} ![б]({dot})\n",
+            encoding="utf-8")
+        text = self.new(self.root / "k.md")
+        self.assertIn("ПЕРШЫ РАДОК", text)
+        self.assertIn("Тэкст ![а](assets/p.png) далей", text)
+        self.assertIn("[^1]: Зноска.\n\n    Яе другі абзац.", text)
+        self.assertNotIn("title:", text)
+        self.assertEqual((self.book["original_title"], self.book["author"]["name"]), ("Кніга", "Янка"))
+        self.assertEqual(self.checked(), 0)
+
+    def test_a_sentence_is_no_chapter(self):
+        (self.root / "k.txt").write_text(f"Глава 1. Дом.\n\n{LONG}\n\nЧастка людзей пайшла дадому.\n\n{LONG}",
+                                         encoding="utf-8")
+        self.new(self.root / "k.txt")
+        self.assertEqual([c["original_title"] for c in self.book["chapters"]], ["Глава 1. Дом."])
+
+    # EPUB files made by hand
+
+    def test_an_epub_written_in_another_manner(self):
+        with zipfile.ZipFile(self.root / "k.epub", "w") as epub:
+            epub.writestr("META-INF/container.xml", "<container><rootfile full-path='c.opf'/></container>")
+            epub.writestr("c.opf", "<opf:package><opf:manifest><opf:item href='a&amp;b.xhtml' id='a'/>"
+                          "<opf:item id='x' href='gone.xhtml'/><opf:item id='p' href='p.xhtml'/>"
+                          "<opf:item id='i' href='i.xhtml'/></opf:manifest><opf:spine><opf:itemref idref='a'/>"
+                          "<opf:itemref idref='x'/><opf:itemref idref='p'/><opf:itemref idref='i'/></opf:spine></opf:package>")
+            epub.writestr("a&b.xhtml", f"<body><h1>Адзін</h1><p>{LONG}</p></body>")
+            epub.writestr("p.xhtml", '<body><h1><a href="toc.xhtml">ЧАСТКА ДРУГАЯ</a></h1></body>')
+            epub.writestr("i.xhtml", '<body><img src="t.png" alt="Партрэт"/></body>')
+            epub.writestr("t.png", PNG)
+        text = self.new(self.root / "k.epub")
+        self.assertIn("ЧАСТКА ДРУГАЯ", text)
+        self.assertIn("![Партрэт](assets/t.png)", text)
+        self.assertIn("gone.xhtml", self.said.getvalue())
+
     # Archives
+
+    def test_a_page_in_a_zip_keeps_its_pictures(self):
+        with zipfile.ZipFile(self.root / "k.zip", "w") as archive:
+            archive.writestr("a/k.html", f"<body><div><h1>Г</h1><p>{LONG}</p><img src='i/p.png'><p>{LONG}</p></div></body>")
+            archive.writestr("a/i/p.png", PNG)
+            archive.writestr("../../out.png", PNG)
+        self.assertIn("](assets/p.png)", self.new(self.root / "k.zip"))
+        self.assertFalse(list(self.root.rglob("out.png")))
+
+    def test_again_from_the_original_inside_the_book(self):
+        (self.root / "k.txt").write_text(LONG, encoding="utf-8")
+        self.new(self.root / "k.txt")
+        self.assertIn(TEXTS["be"], self.new(self.folder / "original" / "k.txt", book_id="k"))
+        self.assertTrue((self.folder / "original" / "k.txt").is_file())
 
     def zip(self, *names):
         with zipfile.ZipFile(self.root / "k.zip", "w") as archive:
@@ -1176,6 +1336,17 @@ class AnyInput(unittest.TestCase):
         name, = belbook.READ_PAGE.findall(text)
         self.assertEqual(max(jpeg_size((self.folder / name).read_bytes())), belbook.PAGE_PIXELS)
 
+    def test_the_paragraphs_of_a_djvu(self):
+        def run(command, **_):
+            return b"1" if command[0] == "djvused" else (LONG + "\n\x1fНовы абзац\n\x1d\x0b\f").encode()
+
+        (self.root / "k.djvu").write_bytes(b"AT&T")
+        with mock.patch.object(belbook.shutil, "which", return_value="x"), \
+                mock.patch.object(belbook.subprocess, "check_output", run):
+            text = self.new(self.root / "k.djvu")
+        self.assertIn("\n\nНовы абзац\n", text)
+        self.assertNotRegex(text, "[\x0b-\x1f]")
+
     @unittest.skipUnless(shutil.which("pdftotext") and shutil.which("pdftoppm"), "Poppler is not installed")
     def test_a_scan_asks_its_language_before_it_draws_pages(self):
         minimal_pdf(self.root / "k.pdf", [""])
@@ -1232,6 +1403,13 @@ def jpeg_size(data):
     while data[at + 1] not in (0xC0, 0xC1, 0xC2):
         at += 2 + int.from_bytes(data[at + 2:at + 4])
     return int.from_bytes(data[at + 7:at + 9]), int.from_bytes(data[at + 5:at + 7])
+
+
+class BrokenPictures(unittest.TestCase):
+    def test_a_broken_gif_is_an_error_the_pdf_survives(self):
+        data = b"GIF89a\x01\0\x01\0\x80\0\0" + b"\0" * 6 + b",\0\0\0\0\x01\0\x01\0\0\x02\x02\x77\x77\0;"
+        with self.assertRaises((ValueError, IndexError)):
+            belbook.gif_to_png(data)
 
 
 class SkillsInstall(unittest.TestCase):
