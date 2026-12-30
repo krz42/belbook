@@ -627,6 +627,11 @@ class OnlyBuild(unittest.TestCase):
         folder, book = self.new("k.md", f"# Lake\n\n{TEXTS['en']}\n", work="build")
         belbook.write_json(folder / "book.json", book | {"work": "translate"})
         self.assertIn("перакладзена 0", self.status(folder))
+        for work in ("translate", "build"):  # the signs of a plain text are safe whichever came first
+            folder, book = self.new("k.txt", TEXTS["en"] + "\n\n1918. A year of $x$.\n", work=work)
+            belbook.write_json(folder / "book.json", book | {"work": "build"})
+            self.assertEqual(self.build(folder)[0], 0)
+            self.assertIn("1918\\. A year of \\$x\\$.", self.edition(folder))
 
     def test_a_state_from_before_the_field_is_a_translation(self):
         book = make_book(self.root)
@@ -1080,6 +1085,16 @@ class AnyInput(unittest.TestCase):
         self.assertEqual([c["original_title"] for c in self.book["chapters"]
                           if c.get("part", [1])[0] == 1], ["Глава 1", "Глава 2"])
 
+    def test_a_letter_keeps_its_greeting_and_signature_and_a_book_its_preface(self):
+        (self.root / "k.html").write_text(f"<body><div><h1>Ліст</h1><p>Дарагі дружа!</p><p>{LONG * 9}</p>"
+                                          "<p>Твой Янка, Вільня, 1919.</p></div></body>", encoding="utf-8")
+        text = self.new(self.root / "k.html")
+        self.assertIn("Дарагі дружа!", text)
+        self.assertIn("Твой Янка", text)
+        (self.root / "k.html").write_text(f"<body><div><h2>Прадмова</h2><p>{LONG * 4}</p></div><div><h2>Глава 1</h2>"
+                                          + f"<p>{LONG}</p>" * 40 + "</div></body>", encoding="utf-8")
+        self.assertIn("Прадмова", self.new(self.root / "k.html"))
+
     def test_a_cyrillic_address(self):
         self.link("https://be.example.org/wiki/Моталь?a=1", {
             "https://be.example.org/wiki/%D0%9C%D0%BE%D1%82%D0%B0%D0%BB%D1%8C?a=1":
@@ -1160,6 +1175,13 @@ class AnyInput(unittest.TestCase):
         text = self.new(self.djvu(), lang="be")
         name, = belbook.READ_PAGE.findall(text)
         self.assertEqual(max(jpeg_size((self.folder / name).read_bytes())), belbook.PAGE_PIXELS)
+
+    @unittest.skipUnless(shutil.which("pdftotext") and shutil.which("pdftoppm"), "Poppler is not installed")
+    def test_a_scan_asks_its_language_before_it_draws_pages(self):
+        minimal_pdf(self.root / "k.pdf", [""])
+        with mock.patch.object(belbook, "page_images") as draw, self.assertRaisesRegex(ValueError, "--lang"):
+            self.new(self.root / "k.pdf")
+        draw.assert_not_called()
 
     def test_djvu_without_its_program_says_what_is_missing(self):
         (self.root / "k.djvu").write_bytes(b"AT&TFORM")
@@ -1286,6 +1308,20 @@ class StatusAndState(unittest.TestCase):
             folder = belbook.unpack(archive, self.root / "elsewhere")
         book = belbook.read_json(folder / "book.json")
         self.assertEqual(belbook.book_status(folder, book)["next"], "ch02")
+
+    def test_a_state_from_1_3_goes_on(self):
+        book = belbook.read_json(self.folder / "book.json")
+        del book["work"]
+        book |= {"title": "Мястэчка", "model": "Claude", "author": {"name": "J", "be": "Дж", "file_as": "J"}}
+        belbook.write_json(self.folder / "book.json", book)
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            folder = belbook.unpack(belbook.pack(self.folder, self.root), self.root / "again")
+            for chapter in book["chapters"]:
+                (folder / chapter["translation"]).write_text("<!-- p01 -->\n\n# Глава\n\nТэкст.\n", encoding="utf-8")
+            code = belbook.build(folder, belbook.read_json(folder / "book.json"),
+                                 Args(chapter=None, through=None, output=None, formats="md"))
+        self.assertEqual(code, 0)
+        self.assertIn("Нейрапераклад: Claude", next((folder / "dist").glob("*.md")).read_text(encoding="utf-8"))
 
     def test_unpack_refuses_a_path_outside_the_book(self):
         archive = self.root / "bad.belbook.zip"

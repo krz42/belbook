@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""belbook рыхтуе кнігу з файла ці спасылкі да перакладу на беларускую, правярае пераклад і збірае MD, EPUB і PDF."""
+"""belbook рыхтуе кнігу з файла ці спасылкі, правярае яе тэкст або пераклад на беларускую і збірае MD, EPUB і PDF."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -224,7 +224,7 @@ def extract(root, book, args):
     for number, content in enumerate(pages, first):
         method = "text-layer"
         if not content.strip() and args.ocr_lang:
-            image = page_picture(pdf, number, "png")
+            image = page_picture(pdf, number, "png", OCR_PIXELS)
             content = subprocess.check_output(["tesseract", "stdin", "stdout", "-l", args.ocr_lang],
                                               input=image).decode("utf-8")
             method = "tesseract"
@@ -847,9 +847,9 @@ def text_cover(words, font, folder, formats):
     return {name: covers[name] for name in formats}
 
 
-def contents_page(markdown):
-    """A page of contents, unless it would list one line."""
-    headings = re.findall(r"^#{1,3} ", markdown.read_text(encoding="utf-8"), re.M)
+def contents_page(markdown, depth=2):
+    """A page of contents down to `depth` levels below the chapter, unless it would list one line."""
+    headings = re.findall(rf"^#{{1,{depth + 1}}} ", markdown.read_text(encoding="utf-8"), re.M)
     return ["--toc"] if len(headings) > 1 else []
 
 
@@ -989,7 +989,7 @@ def build_pdf(root, book, release, args, markdown, pdf, cover=None):
     options = ["-V", "documentclass=article"] if args.chapter else [
         "-V", "documentclass=book", "-V", "classoption=oneside",
         "-V", "classoption=openany",
-        f"--top-level-division={division}", *contents_page(markdown),
+        f"--top-level-division={division}", *contents_page(markdown, book.get("pdf_toc_depth", 2)),
     ]
     if not args.chapter and (toc_depth := book.get("pdf_toc_depth")) is not None:
         options.extend([f"--toc-depth={toc_depth}", "-V", "hyperrefoptions=bookmarksdepth=2"])
@@ -1062,6 +1062,7 @@ CHAPTER_LINE = re.compile(
 PAGE_IMAGE = "<!-- read-page: {} -->"
 # The long side of a page image: enough to read small print, whatever page size the file declares.
 PAGE_PIXELS = 2200
+OCR_PIXELS = 3500  # Tesseract reads an A4 page best at 300 dpi
 READ_PAGE = re.compile(r"<!-- read-page: (\S+) -->")
 STATE_FILES = {"book.json", "glossary.json", "STYLE.md", "facts.json", "wiki-cache.json", "NOTES.md"}
 STATE_FOLDERS = {"chapters", "source", "assets"}
@@ -1105,6 +1106,8 @@ class TextFromHtml(HTMLParser):
     BLOCKS = {"p", "div", "li", "blockquote", "h1", "h2", "h3", "h4", "h5", "h6", "tr", "section", "aside", "article",
               "dt", "dd", "hr", "figcaption"}
     CONTAINERS = BLOCKS - {"hr"} | {"body", "main", "table", "tbody", "td", "ul", "ol", "header", "figure", "form"}
+    # Parts of a page that may hold a whole text; `article` chooses among them.
+    PARTS = {"body", "main", "article", "section", "div", "table", "tbody", "tr", "td", "form"}
     SKIPPED = {"script", "style", "nav", "head"}
     NOTE_TYPES = {"footnote", "endnote", "rearnote", "note", "doc-footnote", "doc-endnote"}
 
@@ -1133,6 +1136,7 @@ class TextFromHtml(HTMLParser):
 
     def add(self, text, own):
         self.records.append({"text": text, "own": own, "path": [number for _, number, _, _ in self.open],
+                             "tags": [tag for tag, *_ in self.open],
                              "ids": self.starts | {id for _, _, id, _ in self.open if id},
                              "inside": self.inside, "note": any(note for *_, note in self.open)})
 
@@ -1341,21 +1345,23 @@ def attach_notes(pages):
 
 
 PAGE_TEXT_SHARE = 0.75
-PAGE_REST_CHARS = 2500
+PAGE_REST_CHARS = 1200
 
 
 def article(records):
-    """The text a web page is about: the innermost element with nearly all of the page's text that is no link.
-    It stops where more than PAGE_REST_CHARS would stay outside: a menu left in is seen, a lost chapter is not."""
+    """The text a web page is about: the innermost part of the page with nearly all of its text that is no link.
+    Only a part of a page is looked into, never a paragraph, and at most PAGE_REST_CHARS stay outside: a menu left
+    in is seen, a lost chapter is not."""
     chosen, depth = records, 0
+    whole = sum(record["own"] for record in records)
     while True:
-        total = sum(record["own"] for record in chosen)
         inside = {}
         for record in chosen:
-            if len(record["path"]) > depth:
+            if len(record["path"]) > depth and record["tags"][depth] in TextFromHtml.PARTS:
                 inside[record["path"][depth]] = inside.get(record["path"][depth], 0) + record["own"]
         best = max(inside, key=inside.get, default=None)
-        if best is None or inside[best] < total * PAGE_TEXT_SHARE or total - inside[best] > PAGE_REST_CHARS:
+        if best is None or inside[best] < sum(record["own"] for record in chosen) * PAGE_TEXT_SHARE or \
+                whole - inside[best] > PAGE_REST_CHARS:
             break
         chosen = [record for record in chosen if len(record["path"]) > depth and record["path"][depth] == best]
         depth += 1
@@ -1503,8 +1509,11 @@ def read_html(path, folder, address=None):
     parser = parse_html(decode_text(path.read_bytes()), web=True)
     attach_notes([("", parser)])
     chosen = article(parser.records)
-    if rest := sum(record["own"] for record in parser.records) - sum(record["own"] for record in chosen):
-        print(f"Па-за тэкстам старонкі засталося знакаў: {rest} (меню, анонсы, подпісы).")
+    kept = {id(record) for record in chosen}
+    if rest := [record["text"] for record in parser.records if id(record) not in kept and record["own"] >= 20]:
+        print("Па-за тэкстам старонкі засталося:")
+        for text in rest:
+            print("  " + textwrap.shorten(as_text(text), 90, placeholder="…"))
     fetch = linked_file(address) if address else local_file(path.parent)
     paragraphs = keep_images([record["text"] for record in chosen], fetch, folder)
     sections = tidy_levels(sections_from_paragraphs([(p, None) for p in top_heading_is_chapter(paragraphs)]))
@@ -1592,15 +1601,15 @@ def read_docx(path, folder):
     return sections_from_paragraphs(paragraphs), meta
 
 
-def page_picture(original, number, kind="jpeg"):
-    """A page of a PDF or DjVu as a picture, `jpeg` or `png`."""
+def page_picture(original, number, kind="jpeg", pixels=PAGE_PIXELS):
+    """A page of a PDF or DjVu as a picture, `jpeg` or `png`, `pixels` on its long side."""
     with tempfile.TemporaryDirectory(prefix="belbook-page-") as tmp:
         if is_djvu(original):
             page = Path(tmp) / "page.pdf"
             run_djvu(["ddjvu", "-format=pdf", f"-page={number}", str(original), str(page)])
             original, number = page, 1
         return subprocess.check_output(["pdftoppm", "-f", str(number), "-l", str(number), "-scale-to",
-                                        str(PAGE_PIXELS), "-singlefile", f"-{kind}", str(original)])
+                                        str(pixels), "-singlefile", f"-{kind}", str(original)])
 
 
 def page_images(original, names, folder):
@@ -1640,7 +1649,6 @@ def read_pdf(path, folder, chapters, from_images=False):
             continue
         images.append(f"source/pages/pdf-{number:04}.jpg")
         paragraphs.append((PAGE_IMAGE.format(images[-1]), number))
-    page_images(path, images, folder)
     ranges = []
     for item in (chapters.split(",") if chapters else []):
         first, _, last = item.strip().partition("-")
@@ -1653,7 +1661,7 @@ def read_pdf(path, folder, chapters, from_images=False):
         chosen = [(p, page) for p, page in paragraphs if first <= page <= last]
         title = next((p.splitlines()[0][:80] for p, _ in chosen if not READ_PAGE.match(p)), None)
         sections.append({"title": title, "paragraphs": chosen, "pdf_pages": [first, last]})
-    return sections, {}
+    return sections, {"page_images": images}
 
 
 def open_url(url):
@@ -1799,9 +1807,10 @@ def new_book(location, into, lang=None, book_id=None, chapters=None, force=False
         if lang == "be" and work == "translate":
             raise ValueError("Кніга ўжо па-беларуску: перакладаць няма чаго.")
         work = work or ("build" if lang == "be" else "translate")
-        if work == "build" and suffix not in (".md", ".markdown"):
+        if suffix not in (".md", ".markdown"):
             for section in sections:
                 section["paragraphs"] = [(as_markdown(p), page) for p, page in section["paragraphs"]]
+        page_images(path, meta.get("page_images", []), folder)
         original = folder / "original"
         original.mkdir()
         shutil.copyfile(path, original / path.name)
@@ -1954,6 +1963,7 @@ def unpack(archive, into, force=False):
         state.extractall(into)
     if not (folder / "book.json").exists():
         raise ValueError("У архіве няма book.json.")
+    (folder / "chapters").mkdir(exist_ok=True)  # an archive holds no empty folder
     print(folder)
     return folder
 
@@ -2138,7 +2148,7 @@ def main():
     new_parser.add_argument("--force", action="store_true", help="Пачаць нанова, калі папка ўжо ёсць.")
     pages_parser = sub.add_parser("pages", help="Аднавіць з арыгінала выявы старонак, якія яшчэ трэба прачытаць.")
     pages_parser.add_argument("--pdf", type=Path, required=True, help="Арыгінал кнігі, PDF або DjVu.")
-    status_parser = sub.add_parser("status", help="Паказаць, што перакладзена, што наступнае, што змянілася ў арыгінале і што не запоўнена ў book.json.")
+    status_parser = sub.add_parser("status", help="Паказаць, што гатова, што наступнае, што змянілася ў арыгінале і што не запоўнена ў book.json.")
     status_parser.add_argument("--json", action="store_true", help="Усё, што вядома, у JSON.")
     pack_parser = sub.add_parser("pack", help="Спакаваць стан кнігі ў <id>.belbook.zip.")
     pack_parser.add_argument("--output", type=Path, default=Path.cwd(), help="Папка для архіва. Па змаўчанні бягучая.")
