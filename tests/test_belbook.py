@@ -76,6 +76,11 @@ class DescribeOpf(unittest.TestCase):
         self.assertIn('<dc:creator opf:role="aut" opf:file-as="Tshemerinsky, Hayim">חיים צ׳מרינסקי</dc:creator>',
                       opf)
 
+    def test_an_apostrophe_pandoc_makes_round_is_the_same_name(self):
+        book = BOOK | {"author": {"name": "Daria T", "be": "Дар'я Т", "file_as": "T, Daria"}}
+        opf = belbook.describe_opf(EPUB3.replace("Хаім Чамярынскі", "Дар’я Т"), book)
+        self.assertIn(">Daria T</dc:creator>", opf)
+
     def test_text_is_escaped(self):
         book = BOOK | {"original_title": "A & B"}
         self.assertIn(">A &amp; B</meta>", belbook.describe_opf(EPUB3, book))

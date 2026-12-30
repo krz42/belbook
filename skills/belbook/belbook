@@ -559,9 +559,10 @@ def edition_metadata(book):
     if not isinstance(author, dict) or not {"name", "be", "file_as"} <= author.keys():
         raise ValueError("У book.json у author павінны быць name (імя ў арыгінале), be і file_as.")
     lang = edition_lang(book)
-    metadata = {"title": shown_title(book, book), "lang": lang}
+    metadata = {"title": shown_title(book, book)}
     if shown_author(book):
         metadata |= {"author": shown_author(book), "author-meta": author["name"]}
+    metadata["lang"] = lang
     if lang == "be":
         metadata["toc-title"] = "Змест"
     if not is_translation(book):
@@ -578,7 +579,8 @@ def describe_opf(opf, book):
     author, text = book["author"], lambda value: escape(value, quote=False)
     if not shown_author(book):
         return opf
-    creator = re.compile(r"<dc:creator([^>]*)>" + re.escape(text(shown_author(book))) + r"</dc:creator>")
+    # The author comes first; Pandoc may have made the name's apostrophe round, so the name itself is not matched.
+    creator = re.compile(r"<dc:creator([^>]*)>[^<]*</dc:creator>")
     match = creator.search(opf)
     if not match:
         raise ValueError("У метаданых EPUB няма аўтара, таму няма куды дапісаць яго імя ў арыгінале.")
