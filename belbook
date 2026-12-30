@@ -86,6 +86,82 @@ def select_chapters(book, chapter_id):
     raise ValueError(f"Невядомая глава: {chapter_id}")
 
 
+# --- Language and work ------------------------------------------------------------------------------------------
+#
+# `original_lang` is the language of the source text and `work` is what is done with it: "translate" into Belarusian
+# or only "build". Everything else (the edition's language, which text it is made of, whether it is labelled a
+# translation) follows from these two and is worked out here.
+
+WORKS = ("translate", "build")
+# Files tag a language by either ISO 639 standard, with or without a region.
+LANG_ALIASES = {"bel": "be", "eng": "en", "rus": "ru", "ukr": "uk", "pol": "pl", "deu": "de", "ger": "de",
+                "fra": "fr", "fre": "fr", "spa": "es", "ita": "it", "lit": "lt", "lav": "lv", "ces": "cs",
+                "cze": "cs", "heb": "he", "iw": "he", "yid": "yi", "ji": "yi"}
+
+
+def language_tag(value):
+    primary = re.split(r"[-_]", (value or "").strip().lower())[0]
+    return LANG_ALIASES.get(primary, primary)
+
+
+def text_language(text):
+    """The language of a text by its letters: Belarusian in any spelling and the languages it is taken for.
+    None when the letters do not settle it; then the file's own tag or --lang decides."""
+    text = text.lower()
+    letters = [char for char in text if char.isalpha()]
+    if len(letters) < 20:
+        return None
+
+    def share(chars):
+        return sum(char in chars for char in letters) / len(letters)
+
+    if share("абвгдеёжзійклмнопрстуўфхцчшыьэюяищъїєґѣѳѵ") > 0.9:
+        if share("ищъ") < 0.01 and share("і") > 0.02 and share("ыўэ") > 0.01:
+            return "be"
+        if share("їєґ") > 0.002 and share("ы") < 0.002:
+            return "uk"
+        if share("ы") > 0.005 and share("и") > 0.02 and share("ў") < 0.002:
+            return "ru"
+        return None
+    if share("ŭ") > 0.002 and not share("ĉĝĥĵŝ"):
+        return "be"
+    if share("ąę") > 0.005 and share("ł") > 0.005:
+        return "pl"
+    words = re.findall(r"[^\W\d_]+", text)
+    if sum(word in ("the", "of", "and", "to", "in", "was", "that") for word in words) / len(words) > 0.1:
+        return "en"
+    return None
+
+
+def is_translation(book):
+    work = book.get("work", "translate")  # a book from before the field is a translation
+    if work not in WORKS:
+        raise ValueError(f"У book.json невядомае work: {work}. Можна: {', '.join(WORKS)}.")
+    return work == "translate"
+
+
+def edition_lang(book):
+    return "be" if is_translation(book) else book["original_lang"]
+
+
+def edition_text(root, book, chapter):
+    """The chapter an edition is made of: the translation, or the source text itself when nothing is translated."""
+    return root / chapter["translation" if is_translation(book) else "source"]
+
+
+def edition_mark(book):
+    return TARGET_MARK if is_translation(book) else SOURCE_MARK
+
+
+def shown_title(book, item):
+    """A title as the edition prints it; an untranslated book needs no second one beside the original."""
+    return item.get("title") or ("" if is_translation(book) else item.get("original_title", ""))
+
+
+def shown_author(book):
+    return book["author"]["be" if is_translation(book) else "name"]
+
+
 def pdf_text(pdf, first=None, last=None, layout=True):
     """The text of a PDF's pages, one string a page. The only place that runs pdftotext: it says the encoding
     both ways. Without it, on Windows pdftotext wrote Latin-1 and dropped every Cyrillic letter (GitHub Actions
@@ -306,8 +382,9 @@ def word_in(form, text):
 
 def check_chapter(root, book, chapter, glossary):
     source_path = root / chapter["source"]
-    target = (root / chapter["translation"]).read_text(encoding="utf-8")
-    translated = units(target, TARGET_MARK)
+    translating = is_translation(book)
+    target = edition_text(root, book, chapter).read_text(encoding="utf-8")
+    translated = units(target, edition_mark(book))
     actual = [mark[1] for mark, _ in translated]
     errors = []
     warnings = []
@@ -334,7 +411,9 @@ def check_chapter(root, book, chapter, glossary):
             errors.append(f"{mark[1]}: старонкі не па парадку або па-за главой.")
         prior = start
     source_blocks = {mark[1]: content for mark, content in original}
-    for mark, block in translated:
+    for number in READ_PAGE.findall(target):
+        errors.append(f"Старонка не прачытаная: {number}.")
+    for mark, block in translated if translating else ():
         body = NOTE_DEF.split(block, maxsplit=1)[0].strip()
         if not body:
             errors.append(f"{mark[1]}: пусты пераклад.")
@@ -359,10 +438,11 @@ def check_chapter(root, book, chapter, glossary):
         if label not in references.intersection(definitions):
             errors.append(f"Прапушчаная зноска арыгінала: {label}.")
     for number, line in enumerate(target.splitlines(), 1):
-        if "\ufffd" in line or re.search(r"[ИиЩщЪъ]", line):
+        if "\ufffd" in line or edition_lang(book) == "be" and re.search(r"[ИиЩщЪъ]", line):
             warnings.append(f"Радок {number}: падазроны сімвал.")
         # Markdown carries the image for a reader who cannot see it: a few words are a label, not a description.
-        for image in IMAGE.finditer(line):
+        # A book only built keeps the words it came with.
+        for image in IMAGE.finditer(line) if translating else ():
             if len(image["alt"].split()) < ALT_WORDS:
                 warnings.append(f"Радок {number}: апісанне выявы карацейшае за {ALT_WORDS} слоў ({image['path']}).")
     return len(expected), errors, warnings
@@ -372,12 +452,13 @@ def check(root, book, chapters, only_translated=False):
     """Check the chapters given; for the whole book mid-way (`only_translated`) the ones not yet translated wait."""
     glossary = read_json(root / "glossary.json")
     failed = False
-    waiting = [chapter["id"] for chapter in chapters if not (root / chapter["translation"]).exists()]
+    waiting = [chapter["id"] for chapter in chapters if not edition_text(root, book, chapter).exists()]
     if waiting and only_translated:
         print(f"Яшчэ не перакладзеныя: {', '.join(waiting)}.", file=sys.stderr)
         chapters = [chapter for chapter in chapters if chapter["id"] not in waiting]
     elif waiting:
-        print(f"Няма перакладу: {', '.join(waiting)}.", file=sys.stderr)
+        what = "перакладу" if is_translation(book) else "тэксту"
+        print(f"Няма {what}: {', '.join(waiting)}.", file=sys.stderr)
         return 1
     for chapter in chapters:
         count, errors, warnings = check_chapter(root, book, chapter, glossary)
@@ -450,36 +531,48 @@ def facts(root, book, args):
 
 
 def edition_metadata(book):
-    """Pandoc metadata: the title page in Belarusian, the file properties name the author in the original."""
+    """Pandoc metadata: the title page in Belarusian, the file properties name the author in the original.
+    A book that is only built says nothing of translation and stays in its own language."""
     author = book["author"]
     if not isinstance(author, dict) or not {"name", "be", "file_as"} <= author.keys():
         raise ValueError("У book.json у author павінны быць name (імя ў арыгінале), be і file_as.")
+    lang = edition_lang(book)
+    metadata = {"title": shown_title(book, book), "lang": lang}
+    if shown_author(book):
+        metadata |= {"author": shown_author(book), "author-meta": author["name"]}
+    if lang == "be":
+        metadata["toc-title"] = "Змест"
+    if not is_translation(book):
+        return metadata
     if not book.get("model"):
         raise ValueError("У book.json няма model: упішы назву мадэлі, якая перакладала, або хаця б ChatGPT ці Claude.")
     # Every edition is labelled: on the title page a reader sees and as the translator in the file's metadata.
-    return {"title": book["title"], "author": author["be"], "author-meta": author["name"], "lang": "be",
-            "toc-title": "Змест", "subtitle": f"Нейрапераклад: {book['model']}",
-            "contributor": [{"text": book["model"], "role": "trl"}]}
+    return metadata | {"subtitle": f"Нейрапераклад: {book['model']}",
+                       "contributor": [{"text": book["model"], "role": "trl"}]}
 
 
 def describe_opf(opf, book):
     """Name the author in the original in an EPUB package, with the Belarusian form and the original title."""
     author, text = book["author"], lambda value: escape(value, quote=False)
-    creator = re.compile(r"<dc:creator([^>]*)>" + re.escape(text(author["be"])) + r"</dc:creator>")
+    if not shown_author(book):
+        return opf
+    creator = re.compile(r"<dc:creator([^>]*)>" + re.escape(text(shown_author(book))) + r"</dc:creator>")
     match = creator.search(opf)
     if not match:
         raise ValueError("У метаданых EPUB няма аўтара, таму няма куды дапісаць яго імя ў арыгінале.")
     if 'version="3.0"' not in opf:
-        attributes = f'{match[1]} opf:file-as="{escape(author["file_as"])}"'
+        attributes = match[1] + (f' opf:file-as="{escape(author["file_as"])}"' if author["file_as"] else "")
         return opf[:match.start()] + f"<dc:creator{attributes}>{text(author['name'])}</dc:creator>" + opf[match.end():]
     opf = opf[:match.start()] + f"<dc:creator{match[1]}>{text(author['name'])}</dc:creator>" + opf[match.end():]
     meta = []
     if creator_id := re.search(r'id="([^"]+)"', match[1]):
-        meta.append(f'<meta refines="#{creator_id[1]}" property="alternate-script" xml:lang="be">'
-                    f'{text(author["be"])}</meta>')
-        meta.append(f'<meta refines="#{creator_id[1]}" property="file-as">{text(author["file_as"])}</meta>')
+        if is_translation(book):
+            meta.append(f'<meta refines="#{creator_id[1]}" property="alternate-script" xml:lang="be">'
+                        f'{text(author["be"])}</meta>')
+        if author["file_as"]:
+            meta.append(f'<meta refines="#{creator_id[1]}" property="file-as">{text(author["file_as"])}</meta>')
     title_id = re.search(r'<dc:title id="([^"]+)"', opf)
-    if title_id and book.get("original_title"):
+    if title_id and book.get("original_title") and is_translation(book):
         meta.append(f'<meta refines="#{title_id[1]}" property="alternate-script" xml:lang="{book["original_lang"]}">'
                     f'{text(book["original_title"])}</meta>')
     end = re.search(r"\n([ \t]*)</metadata>", opf)
@@ -515,7 +608,7 @@ def describe_epub(path, book):
                 data = describe_opf(data.decode("utf-8"), book).encode("utf-8")
             elif info.filename.endswith(".xhtml"):
                 data = describe_notes(data.decode("utf-8"))
-                if info.filename.endswith("nav.xhtml"):
+                if info.filename.endswith("nav.xhtml") and edition_lang(book) == "be":
                     # Pandoc names the landmarks in English whatever the book's language; readers show them in menus.
                     for english, belarusian in EPUB_LANDMARKS.items():
                         data = data.replace(f">{english}</a>", f">{belarusian}</a>")
@@ -533,13 +626,14 @@ def build(root, book, args):
         chapters = chapters[:chapters.index(last) + 1]
     elif not args.chapter and (left := book_status(root, book)["next"]):
         # The full edition waits for the last block; status counts them, no field in book.json says it by hand.
-        raise ValueError(f"Перакладзена не ўсё: наступная глава — {left}. Каб сабраць кнігу да пэўнай главы, дадай --through <глава>.")
+        done = "Перакладзена" if is_translation(book) else "Прачытана"
+        raise ValueError(f"{done} не ўсё: наступная глава — {left}. Каб сабраць кнігу да пэўнай главы, дадай --through <глава>.")
     # The formats the person asked for are kept in the book, so every chapter and every new chat builds the same.
     formats = parse_formats(args.formats or book.get("formats"))
     if check(root, book, chapters):
         return 1
     metadata = edition_metadata(book)
-    if any((root / chapter["source"]).exists() for chapter in chapters):
+    if is_translation(book) and any((root / chapter["source"]).exists() for chapter in chapters):
         record_hashes(root, book, chapters)
         write_json(root / "book.json", book)
     release = book.get("release", {})
@@ -549,30 +643,40 @@ def build(root, book, args):
     one_chapter = bool(args.chapter)
     if one_chapter:
         release = {}
-    translator = metadata["contributor"][0]
+    translator = metadata.get("contributor", [])
     metadata.update(release.get("metadata", {}))
-    metadata["contributor"] = [entry for entry in metadata["contributor"] if entry.get("role") != "trl"]
-    metadata["contributor"].append(translator)
+    if translator:
+        metadata["contributor"] = [entry for entry in metadata["contributor"] if entry.get("role") != "trl"]
+        metadata["contributor"] += translator
     # The cover says what the title page says, before the title page adds how far the translation goes.
-    cover_words = {"title": metadata["title"], "author": metadata["author"], "label": metadata["subtitle"]}
+    cover_words = {"title": metadata["title"], "author": metadata.get("author", ""),
+                   "label": metadata.get("subtitle", "")}
     scope = None
     if args.chapter:
-        scope = "Пробны пераклад" if chapters[0].get("pilot") else chapters[0]["title"]
+        pilot = chapters[0].get("pilot") and is_translation(book)
+        scope = "Пробны пераклад" if pilot else shown_title(book, chapters[0])
     elif args.through:
-        scope = chapters[-1].get("preview_subtitle", f"Пераклад да главы «{chapters[-1]['title']}» уключна")
+        title = shown_title(book, chapters[-1])
+        if edition_lang(book) != "be":
+            scope = f"1–{len(chapters)} / {len(book['chapters'])}"
+        elif is_translation(book):
+            scope = f"Пераклад да главы «{title}» уключна"
+        else:
+            scope = f"Да главы «{title}» уключна"
+        scope = chapters[-1].get("preview_subtitle", scope)
     if scope:
         # A Markdown hard line break: the scope and the label on two lines of the title page.
-        metadata["subtitle"] = f"{scope}\\\n{metadata['subtitle']}"
+        metadata["subtitle"] = "\\\n".join(filter(None, [scope, metadata.get("subtitle")]))
     header = "---\n" + "\n".join(
         f"{key}: {json.dumps(value, ensure_ascii=False)}" for key, value in metadata.items()
     ) + "\n---\n\n"
     contents = []
     for chapter in chapters:
-        draft = (root / chapter["translation"]).read_text(encoding="utf-8")
+        draft = edition_text(root, book, chapter).read_text(encoding="utf-8")
         # Note labels are local to each chapter while drafting.
         if len(chapters) > 1:
             draft = NOTE.sub(lambda m: f"[^{chapter['id']}-{m[1]}]", draft)
-        contents.append(re.sub(r"\n\n\n+", "\n\n", TARGET_MARK.sub("", draft)).strip())
+        contents.append(re.sub(r"\n\n\n+", "\n\n", edition_mark(book).sub("", draft)).strip())
     if release.get("cover") and (credit := release.get("cover_credit")):
         contents.append(credit)
     destination = args.output or root / "dist"
@@ -1163,11 +1267,27 @@ def source_text(paragraphs):
     return "\n\n".join(out) + "\n"
 
 
-def new_book(location, into, lang=None, book_id=None, chapters=None, force=False):
+# What Markdown would take for a list, a heading, a quote or a table at the start of a line of plain text.
+MARKDOWN_START = re.compile(r"^(?:([-+>#:|=%])|(\(?(?:\d+|[A-Za-z]|[ivxlcdmIVXLCDM]+))([.)])(?=\s))", re.M)
+MARKDOWN_INLINE = re.compile(r"[\\`*_\[\]<$^~@]|&(?=#?\w+;)")
+
+
+def as_markdown(paragraph):
+    """A paragraph of a text that was not Markdown, so that Pandoc prints the signs it has."""
+    if READ_PAGE.match(paragraph) or IMAGE.fullmatch(paragraph) or re.fullmatch(r"\*(?: ?\*){2,}", paragraph):
+        return paragraph
+    heading, text = re.match(r"(#{1,6} )?(.*)", paragraph, re.S).groups()
+    text = MARKDOWN_INLINE.sub(r"\\\g<0>", text)
+    return (heading or "") + MARKDOWN_START.sub(
+        lambda m: f"\\{m[1]}" if m[1] else f"{m[2]}\\{m[3]}", text)
+
+
+def new_book(location, into, lang=None, book_id=None, chapters=None, force=False, work=None):
     """Make translated-books/<id>/ from a file or a link: book.json, glossary.json, STYLE.md, source/."""
-    work = Path(tempfile.mkdtemp(prefix="belbook-"))
+    folder = None
+    download_to = Path(tempfile.mkdtemp(prefix="belbook-"))
     try:
-        path = download(location, work) if re.match(r"https?://", location) else Path(location)
+        path = download(location, download_to) if re.match(r"https?://", location) else Path(location)
         if not path.is_file():
             raise ValueError(f"Няма файла: {location}")
         suffix = path.suffix.lower()
@@ -1189,9 +1309,17 @@ def new_book(location, into, lang=None, book_id=None, chapters=None, force=False
             raise ValueError(f"Невядомы фармат: {suffix or path.name}. Падыходзяць PDF, EPUB, DOCX, TXT, MD, HTML.")
         if not any(section["paragraphs"] for section in sections):
             raise ValueError("У кнізе не знайшлося тэксту.")
-        lang = lang or meta.get("original_lang", "").split("-")[0]
+        text = "\n".join(p for section in sections for p, _ in section["paragraphs"]
+                         if not READ_PAGE.match(p) and not IMAGE.fullmatch(p))
+        lang = language_tag(lang or text_language(text) or meta.get("original_lang"))
         if not lang or not LANG.fullmatch(lang):
-            raise ValueError("Пазнач мову арыгінала: --lang (he, en, pl…).")
+            raise ValueError("Пазнач мову арыгінала: --lang (be, he, en, pl…).")
+        if lang == "be" and work == "translate":
+            raise ValueError("Кніга ўжо па-беларуску: перакладаць няма чаго.")
+        work = work or ("build" if lang == "be" else "translate")
+        if work == "build" and suffix not in (".md", ".markdown"):
+            for section in sections:
+                section["paragraphs"] = [(as_markdown(p), page) for p, page in section["paragraphs"]]
         original = folder / "original"
         original.mkdir()
         shutil.copyfile(path, original / path.name)
@@ -1218,7 +1346,7 @@ def new_book(location, into, lang=None, book_id=None, chapters=None, force=False
                 entries.append(entry)
         book = {"id": book_id, "title": "", "original_title": meta.get("original_title", ""),
                 "author": {"name": meta.get("author", ""), "be": "", "file_as": ""},
-                "original_lang": lang, "model": "", "input": f"original/{path.name}",
+                "original_lang": lang, "work": work, "model": "", "input": f"original/{path.name}",
                 "mode": "auto", "formats": list(FORMAT_TOOLS), "chapters": entries}
         if (folder / "assets").is_dir():
             book["assets"] = sorted(path.relative_to(folder).as_posix() for path in (folder / "assets").iterdir())
@@ -1228,9 +1356,15 @@ def new_book(location, into, lang=None, book_id=None, chapters=None, force=False
         write_json(folder / "glossary.json", [])
         (folder / "STYLE.md").write_text(f"# {book_id}: стыль\n", encoding="utf-8")
         print(f"Кніга: {folder}. Глаў: {number}; разам з часткамі: {len(entries)}.")
+        print(f"Мова: {lang}. " + ("Праца: пераклад." if work == "translate" else "Праца: толькі зборка."))
         return folder
+    except BaseException:
+        # A folder without book.json is no book: the next try with the right parameters starts clean.
+        if folder and not (folder / "book.json").exists():
+            shutil.rmtree(folder, ignore_errors=True)
+        raise
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        shutil.rmtree(download_to, ignore_errors=True)
 
 
 # --- Progress and the state file --------------------------------------------------------------------------------
@@ -1249,32 +1383,35 @@ def record_hashes(root, book, chapters):
 
 
 def book_status(root, book):
+    translating = is_translation(book)
     chapters, changed, to_read, done = [], [], [], 0
     for chapter in book["chapters"]:
         source = root / chapter["source"]
         source_text_ = source.read_text(encoding="utf-8") if source.exists() else ""
         wanted = [mark[1] for mark, _ in units(source_text_, SOURCE_MARK)]
-        target = root / chapter["translation"]
-        have = {mark[1] for mark, body in units(target.read_text(encoding="utf-8"), TARGET_MARK)
-                if NOTE_DEF.split(body, maxsplit=1)[0].strip()} if target.exists() else set()
+        target = edition_text(root, book, chapter)
+        have = {mark[1] for mark, body in units(target.read_text(encoding="utf-8"), edition_mark(book))
+                if NOTE_DEF.split(body, maxsplit=1)[0].strip() and not READ_PAGE.search(body)
+                } if target.exists() else set()
         left = [block for block in wanted if block not in have] if wanted else ([] if have else ["*"])
         to_read += READ_PAGE.findall(source_text_)
-        recorded = chapter.get("source_sha256", {})
+        recorded = chapter.get("source_sha256", {}) if translating else {}
         changed += [f"{chapter['id']}/{block}" for block, digest in block_hashes(source_text_).items()
                     if block in recorded and recorded[block] != digest]
         done += not left
         chapters.append({"id": chapter["id"], "left": left})
-    missing = [name for name, value in (("title", book.get("title")), ("author.name", book["author"].get("name")),
-                                        ("author.be", book["author"].get("be")),
+    missing = [name for name, value in (("title", shown_title(book, book)),
+                                        ("author.name", book["author"].get("name")),
+                                        ("author.be", book["author"].get("be") or not translating),
                                         ("author.file_as", book["author"].get("file_as")),
-                                        ("model", book.get("model")),
+                                        ("model", book.get("model") or not translating),
                                         ("release.filename", book.get("release", {}).get("filename")))
                if not value]
     untitled = [chapter["id"] for chapter in book["chapters"] if not chapter.get("title")]
-    if untitled:
+    if untitled and translating:
         missing.append(f"title у {untitled[0]}" if len(untitled) == 1 else
                        f"title у {len(untitled)} главах і частках ({untitled[0]}…{untitled[-1]})")
-    return {"chapters": len(book["chapters"]), "done": done,
+    return {"work": "translate" if translating else "build", "chapters": len(book["chapters"]), "done": done,
             "next": next((entry["id"] for entry in chapters if entry["left"]), None),
             "left": {entry["id"]: entry["left"] for entry in chapters if entry["left"]},
             "changed": changed, "to_read": to_read, "missing": missing}
@@ -1282,8 +1419,9 @@ def book_status(root, book):
 
 def show_status(root, book, as_json):
     status = book_status(root, book)
-    print(f"Глаў і частак {status['chapters']}, перакладзена {status['done']}.")
-    print(f"Наступная: {status['next']}." if status["next"] else "Перакладзена ўсё.")
+    done = "перакладзена" if is_translation(book) else "гатова"
+    print(f"Глаў і частак {status['chapters']}, {done} {status['done']}.")
+    print(f"Наступная: {status['next']}." if status["next"] else f"{done.capitalize()} ўсё.")
     if status["changed"]:
         print(f"Арыгінал змяніўся пасля перакладу: {', '.join(status['changed'])}.")
     if status["to_read"]:
@@ -1437,7 +1575,7 @@ ARGPARSE_BE = {
 }
 METAVARS = {"book": "ПАПКА", "pdf": "PDF", "chapter": "ГЛАВА", "through": "ГЛАВА", "output": "ПАПКА",
             "ocr_lang": "МОВА", "lang": "МОВА", "formats": "ФАРМАТЫ", "id": "ID", "chapters": "СТАРОНКІ",
-            "into": "ПАПКА", "terms": "НАЗВА", "input": "ФАЙЛ", "archive": "ZIP"}
+            "into": "ПАПКА", "work": "ПРАЦА", "terms": "НАЗВА", "input": "ФАЙЛ", "archive": "ZIP"}
 
 
 class HelpFormatter(argparse.HelpFormatter):
@@ -1500,6 +1638,9 @@ def main():
     new_parser = sub.add_parser("new", help="Пачаць кнігу з файла ці спасылкі: PDF, EPUB, DOCX, TXT, MD, HTML.")
     new_parser.add_argument("input", help="Файл або спасылка.")
     new_parser.add_argument("--lang", help="Мова арыгінала, калі яе няма ў файле: he, en, pl…")
+    new_parser.add_argument("--work", choices=WORKS,
+                            help="build — толькі сабраць кнігу на яе мове, translate — перакласці. Без --work "
+                                 "беларуская кніга збіраецца, іншая перакладаецца.")
     new_parser.add_argument("--id", help="Папка кнігі: <аўтар>-<кніга> лацінкай.")
     new_parser.add_argument("--chapters", help="Для PDF: старонкі глаў, напрыклад 1-12,13-30,31-44.")
     new_parser.add_argument("--into", type=Path, default=Path("translated-books"),
@@ -1529,7 +1670,7 @@ def main():
             return show_environment(args, manifest)
         if args.command == "new":
             folder = new_book(args.input, args.into, lang=args.lang, book_id=args.id, chapters=args.chapters,
-                              force=args.force)
+                              force=args.force, work=args.work)
             return show_status(folder, read_json(folder / "book.json"), False)
         if args.command == "unpack":
             folder = unpack(args.archive, args.into, force=args.force)

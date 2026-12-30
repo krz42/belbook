@@ -516,6 +516,166 @@ class Cover(unittest.TestCase):
         self.assertIn("Сто % & $5 #1 — {кніга}_", " ".join(self.first_page().split()))
 
 
+TEXTS = {
+    "be": "Вецер гнаў па возеры дробную хвалю, і рыбакі, што выйшлі да сонца, ужо вярталіся дадому з уловам.",
+    "be, 1919": "Вось і прычакала шчасьця, гадавала, вырас, бывай маці здарова, сабраўся і гайда ў сьвет, да людзёй чужых.",
+    "be, łacinka": "Viecier hnaŭ pa voziery drobnuju chvalu, i rybaki, što vyjšli da sonca, užo viartalisia dadomu z ułovam.",
+    "ru": "Ветер гнал по озеру мелкую волну, и рыбаки, вышедшие до солнца, уже возвращались домой с уловом.",
+    "uk": "Вітер гнав по озеру дрібну хвилю, і рибалки, що вийшли до сонця, вже поверталися додому з її уловом.",
+    "pl": "Wiatr gnał po jeziorze drobną falę, a rybacy, którzy wyszli przed słońcem, wracali już do domu z połowem.",
+    "en": "The wind drove small waves over the lake, and the fishermen who had gone out before dawn were on the way home.",
+}
+
+
+class LanguageOfTheText(unittest.TestCase):
+    """The language is read from the text itself; a file's tag is often missing or wrong."""
+
+    def test_belarusian_in_any_spelling_and_its_neighbours(self):
+        for name, text in TEXTS.items():
+            with self.subTest(name):
+                self.assertEqual(belbook.text_language(text), name.split(",")[0])
+
+    def test_a_language_it_does_not_know_is_no_answer(self):
+        for text in ("Вятърът гонеше дребни вълни по езерото и рибарите вече се връщаха у дома със своя улов.",
+                     "Der Wind trieb kleine Wellen über den See, und die Fischer kehrten schon nach Hause zurück.",
+                     "La vento pelis ondetojn sur la lago, kaj la fiŝistoj jam revenis hejmen; ankaŭ ĉiuj infanoj.",
+                     "Көл бетінде жел ұсақ толқындарды қуып, таңға дейін шыққан балықшылар үйге қайтып келе жатты.",
+                     "הרוח נשבה על פני האגם", "12", ""):
+            with self.subTest(text):
+                self.assertIsNone(belbook.text_language(text))
+
+
+class OnlyBuild(unittest.TestCase):
+    """A text already in the language wanted is built as it is: no model, no label, no talk of translation."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def new(self, name, text, **options):
+        (self.root / name).write_text(text, encoding="utf-8")
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+            folder = belbook.new_book(str(self.root / name), self.root / "books", force=True, **options)
+        return folder, belbook.read_json(folder / "book.json")
+
+    def build(self, folder, formats="md", **scope):
+        said = io.StringIO()
+        args = Args(**({"chapter": None, "through": None, "output": None, "formats": formats} | scope))
+        with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+            code = belbook.build(folder, belbook.read_json(folder / "book.json"), args)
+        return code, said.getvalue()
+
+    def edition(self, folder):
+        return next((folder / "dist").glob("*.md")).read_text(encoding="utf-8")
+
+    def status(self, folder):
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            belbook.show_status(folder, belbook.read_json(folder / "book.json"), False)
+        return said.getvalue()
+
+    def test_the_text_decides_the_work_whatever_the_file_says(self):
+        for tag, name, work in (("en", "be", "build"), ("bel", "be, łacinka", "build"), ("be", "en", "translate"),
+                                ("", "be, 1919", "build"), ("be-BY", "uk", "translate")):
+            with self.subTest(name):
+                _, book = self.new("k.html", f'<html lang="{tag}"><h1>K</h1><p>{TEXTS[name]}</p></html>')
+                self.assertEqual((book["original_lang"], book["work"]), (name.split(",")[0], work))
+
+    def test_a_named_language_wins_over_the_text(self):
+        _, book = self.new("k.txt", TEXTS["ru"], lang="bel")
+        self.assertEqual((book["original_lang"], book["work"]), ("be", "build"))
+
+    def test_a_belarusian_book_builds_at_once(self):
+        folder, _ = self.new("k.md", f"# Возера\n\n{TEXTS['be']}\n")
+        code, said = self.build(folder)
+        self.assertEqual(code, 0, said)
+        edition = self.edition(folder)
+        self.assertIn(TEXTS["be"], edition)
+        self.assertIn('lang: "be"', edition)
+        for word in ("ерапераклад", "ранслат", "trl", "<!--"):
+            self.assertNotIn(word, edition)
+        self.assertNotIn("ераклад", said + self.status(folder))
+        self.assertNotIn("model", self.status(folder))
+        self.assertNotIn("author.be", self.status(folder))
+
+    def test_do_not_translate_keeps_the_language_of_the_book(self):
+        folder, book = self.new("k.md", f"# Lake\n\n{TEXTS['en']}\n", work="build")
+        self.assertEqual(book["work"], "build")
+        self.assertEqual(self.build(folder)[0], 0)
+        self.assertIn('lang: "en"', self.edition(folder))
+        self.assertNotRegex(self.edition(folder), "[а-яўі]")
+
+    def test_a_belarusian_text_is_not_translated_into_belarusian(self):
+        with self.assertRaisesRegex(ValueError, "ўжо па-беларуску"):
+            self.new("k.md", TEXTS["be"], work="translate")
+        self.assertFalse((self.root / "books" / "k").exists())
+
+    def test_a_change_of_mind_is_one_field(self):
+        folder, book = self.new("k.md", f"# Lake\n\n{TEXTS['en']}\n", work="build")
+        belbook.write_json(folder / "book.json", book | {"work": "translate"})
+        self.assertIn("перакладзена 0", self.status(folder))
+
+    def test_a_state_from_before_the_field_is_a_translation(self):
+        book = make_book(self.root)
+        self.assertNotIn("work", book)
+        self.assertIn("перакладзена", self.status(self.root))
+        self.assertIn("Нейрапераклад", belbook.edition_metadata(BOOK)["subtitle"])
+
+    def test_plain_text_is_not_read_as_markdown(self):
+        lines = ["- Дзе ты быў?", "1918. Вільня ў снезе.", "II. Другі раздзел", "зорка * і [дужкі] і _рыса_",
+                 "5 < 6 і 100 $ і 200 $", "> знак", "\\ рыска"]
+        folder, _ = self.new("k.txt", TEXTS["be"] + "\n\n" + "\n\n".join(lines) + "\n\n* * *\n\nКанец.\n")
+        self.assertEqual(self.build(folder)[0], 0)
+        if not shutil.which("pandoc"):
+            self.skipTest("pandoc is not installed")
+        source = next((folder / "dist").glob("*.md"))
+        plain = subprocess.run([*belbook.pandoc_base(folder, source), "--to=html", "--wrap=none"], check=True,
+                               capture_output=True, text=True, encoding="utf-8").stdout
+        for line in lines:
+            with self.subTest(line):
+                self.assertIn(f"<p>{line.replace('<', '&lt;').replace('>', '&gt;')}</p>", plain)
+        self.assertIn("<hr", plain)
+
+    def test_a_page_not_yet_read_holds_the_edition(self):
+        folder, book = self.new("k.md", f"# Возера\n\n{TEXTS['be']}\n")
+        source = folder / book["chapters"][0]["source"]
+        read = source.read_text(encoding="utf-8")
+        source.write_text(read + "\n<!-- p09 -->\n\n<!-- read-page: source/pages/pdf-0009.png -->\n", encoding="utf-8")
+        self.assertIn("Наступная: ch01", self.status(folder))
+        with self.assertRaisesRegex(ValueError, "ch01"):
+            self.build(folder)
+        self.assertEqual(self.build(folder, through="ch01")[0], 1)
+        source.write_text(read, encoding="utf-8")
+        self.assertIn("Гатова ўсё", self.status(folder))
+
+    def test_part_of_a_book_does_not_speak_of_translation(self):
+        folder, _ = self.new("k.md", "".join(f"# Глава {n}\n\n{TEXTS['be']}\n\n" for n in (1, 2)))
+        self.assertEqual(self.build(folder, through="ch01")[0], 0)
+        self.assertIn("Да главы «Глава 1» уключна", self.edition(folder))
+        self.assertNotIn("ераклад", self.edition(folder))
+
+    @unittest.skipUnless(shutil.which("pandoc"), "pandoc is not installed")
+    def test_the_epub_names_only_what_is_known(self):
+        folder, book = self.new("k.md", f"# Lake\n\n{TEXTS['en']}[^1]\n\n[^1]: A note.\n", work="build")
+        for author in ("", "Jane Doe"):
+            book["author"]["name"] = author
+            belbook.write_json(folder / "book.json", book)
+            code, said = self.build(folder, formats="epub")
+            self.assertEqual(code, 0, said)
+            with zipfile.ZipFile(next((folder / "dist").glob("*.epub"))) as epub:
+                files = {name: epub.read(name).decode("utf-8") for name in epub.namelist()
+                         if name.endswith((".opf", ".xhtml"))}
+            opf = next(text for name, text in files.items() if name.endswith(".opf"))
+            self.assertIn("<dc:language>en</dc:language>", opf)
+            self.assertEqual("<dc:creator" in opf, bool(author))
+            self.assertNotIn('role="marc:relators">trl', opf)
+            self.assertNotRegex("".join(files.values()), "[а-яўі]")
+
+
 class FullEdition(unittest.TestCase):
     """A full edition is built when status finds nothing left to translate; no field says so by hand."""
 
