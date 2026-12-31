@@ -1,0 +1,2396 @@
+#!/usr/bin/env python3
+"""belbook рыхтуе кнігу з файла ці спасылкі, правярае яе тэкст або пераклад на беларускую і збірае MD, EPUB і PDF."""
+
+import argparse
+import base64
+import binascii
+from concurrent.futures import ThreadPoolExecutor
+import errno
+import hashlib
+from html import escape, unescape
+from html.parser import HTMLParser
+from http.client import HTTPException
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+import unicodedata
+import zipfile
+import zlib
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, unquote, urlencode, urljoin, urlsplit, urlunsplit
+import posixpath
+from urllib.request import Request, urlopen
+
+# The skill folder: the command and pandoc/ travel together, in the repository and in an installed skill.
+ROOT = Path(__file__).resolve().parent
+# Wikimedia asks every client to name itself with a way to reach its authors.
+USER_AGENT = "belbook/1.0 (https://github.com/krz42/belbook)"
+# Seconds one run may spend waiting out «too many requests» before lookup answers from the glossary and cache.
+API_WAIT_BUDGET = 60
+API_WAITED = [0]
+# A block of the original: its id, and its PDF pages when the book came from a PDF.
+SOURCE_MARK = re.compile(r"^<!-- ([a-z][a-z0-9-]*)(?:: (\d+)(?:-(\d+))?)? -->[ \t]*$", re.M)
+TARGET_MARK = re.compile(r"^<!-- ([a-z][a-z0-9-]*) -->[ \t]*$", re.M)
+# A note definition is `[^x]:` at the start of a line, as in pandoc; anywhere else `[^x]` is a reference, even
+# right before a colon («…пра Ахера[^aher]: …»).
+NOTE = re.compile(r"\[\^([^\]\n]+)\]")
+NOTE_DEF = re.compile(r"^\[\^([^\]\n]+)\]:", re.M)
+HE_VOWELS = re.compile(r"[\u0591-\u05bd\u05bf\u05c1\u05c2\u05c4\u05c5\u05c7]")
+BIDI = re.compile(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+CONTROL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufffe\uffff]")
+LANG = re.compile(r"[a-z]{2,3}(?:-[a-z]+)*")
+QID = re.compile(r"Q[1-9][0-9]*")
+IMAGE = re.compile(r"!\[(?P<alt>[^\]]*)\]\((?P<path>[^)\s]+)[^)]*\)")
+ALT_WORDS = 8
+FORMAT_TOOLS = {"md": (), "epub": ("pandoc",), "pdf": ("pandoc", "xelatex")}
+# The formats Pandoc builds into one file with the cover inside; the Markdown links its images instead.
+BOUND_FORMATS = ("epub", "pdf")
+# A cover of words is typeset by XeLaTeX; the EPUB takes it as a picture, which Poppler draws (`text_cover`).
+COVER_TOOLS = {"epub": ("xelatex", "pdftoppm"), "pdf": ("xelatex",)}
+TOOL_NAMES = {"pandoc": "Pandoc", "xelatex": "XeLaTeX", "pdftoppm": "Poppler"}
+PDF_FONT = "Noto Serif"
+FORMAT_NAMES = {"md": "MD", "epub": "EPUB", "pdf": "PDF"}
+HOSTS = {"github.com": "https://github.com", "wikipedia.org": "https://www.wikipedia.org",
+         "pypi.org": "https://pypi.org/simple/"}
+
+
+def read_json(path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Файл {path.name} пашкоджаны: радок {exc.lineno}, слупок {exc.colno}.") from exc
+
+
+def write_json(path, data):
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, delete=False
+    ) as stream:
+        temp = Path(stream.name)
+        try:
+            json.dump(data, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+            stream.close()
+            temp.replace(path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def select_chapters(book, chapter_id):
+    if chapter_id is None:
+        if not book["chapters"]:
+            raise ValueError("У наладах кнігі няма глаў.")
+        return book["chapters"]
+    for chapter in book["chapters"]:
+        if chapter["id"] == chapter_id:
+            return [chapter]
+    raise ValueError(f"Невядомая глава: {chapter_id}")
+
+
+# --- Language and work ------------------------------------------------------------------------------------------
+#
+# `original_lang` is the language of the source text and `work` is what is done with it: "translate" into Belarusian
+# or only "build". Everything else (the edition's language, which text it is made of, whether it is labelled a
+# translation) follows from these two and is worked out here.
+
+WORKS = ("translate", "build")
+# Files tag a language by either ISO 639 standard, with or without a region.
+LANG_ALIASES = {"bel": "be", "eng": "en", "rus": "ru", "ukr": "uk", "pol": "pl", "deu": "de", "ger": "de",
+                "fra": "fr", "fre": "fr", "spa": "es", "ita": "it", "lit": "lt", "lav": "lv", "ces": "cs",
+                "cze": "cs", "heb": "he", "iw": "he", "yid": "yi", "ji": "yi"}
+
+
+def language_tag(value):
+    primary = re.split(r"[-_]", (value or "").strip().lower())[0]
+    return LANG_ALIASES.get(primary, primary)
+
+
+def text_language(text):
+    """The language of a text by its letters: Belarusian in any spelling and the languages it is taken for.
+    None when the letters do not settle it; then the file's own tag or --lang decides."""
+    text = text.lower()
+    letters = [char for char in text if char.isalpha()]
+    if len(letters) < 20:
+        return None
+
+    def share(chars):
+        return sum(char in chars for char in letters) / len(letters)
+
+    known = "абвгдеёжзійклмнопрстуўфхцчшыьэюяищъїєґѣѳѵ"
+    if sum("\u0400" <= char <= "\u052f" and char not in known for char in letters) / len(letters) > 0.003:
+        return None  # ө, ү, ә, ј… are letters of other languages
+    if share(known) > 0.9:
+        if share("ищъ") < 0.01 and share("і") > 0.02 and share("ыўэ") > 0.01:
+            return "be"
+        if share("їєґ") > 0.002 and share("ы") < 0.002:
+            return "uk"
+        if share("ы") > 0.005 and share("и") > 0.02 and share("ў") < 0.002:
+            return "ru"
+        return None
+    if share("ŭ") > 0.002 and not share("ĉĝĥĵŝ"):
+        return "be"
+    if share("ąę") > 0.005 and share("ł") > 0.005:
+        return "pl"
+    words = re.findall(r"[^\W\d_]+", text)
+    if sum(word in ("the", "of", "and", "to", "in", "was", "that") for word in words) / len(words) > 0.1:
+        return "en"
+    return None
+
+
+def is_translation(book):
+    work = book.get("work", "translate")  # a book from before the field is a translation
+    if work not in WORKS:
+        raise ValueError(f"У book.json невядомае work: {work}. Можна: {', '.join(WORKS)}.")
+    return work == "translate"
+
+
+def edition_lang(book):
+    return "be" if is_translation(book) else book["original_lang"]
+
+
+def edition_text(root, book, chapter):
+    """The chapter an edition is made of: the translation, or the source text itself when nothing is translated."""
+    return root / chapter["translation" if is_translation(book) else "source"]
+
+
+def edition_mark(book):
+    return TARGET_MARK if is_translation(book) else SOURCE_MARK
+
+
+def shown_title(book, item):
+    """A title as the edition prints it; an untranslated book needs no second one beside the original."""
+    return item.get("title") or ("" if is_translation(book) else item.get("original_title", ""))
+
+
+def shown_author(book):
+    return book["author"]["be" if is_translation(book) else "name"]
+
+
+def pdf_text(pdf, first=None, last=None, layout=True):
+    """The text of a PDF's pages, one string a page. The only place that runs pdftotext: it says the encoding
+    both ways. Without it, on Windows pdftotext wrote Latin-1 and dropped every Cyrillic letter (GitHub Actions
+    run 50466347722; xpdf 4.06 does the same), and Python decodes with the system code page (cp1252)."""
+    command = ["pdftotext", "-enc", "UTF-8", *(["-layout"] if layout else [])]
+    if first is not None:
+        command += ["-f", str(first)]
+    if last is not None:
+        command += ["-l", str(last)]
+    pages = subprocess.check_output([*command, str(pdf), "-"], text=True, encoding="utf-8").split("\f")
+    if pages[-1] == "":
+        pages.pop()
+    return pages
+
+
+def is_djvu(path):
+    return Path(path).suffix.lower() in (".djvu", ".djv")
+
+
+def run_djvu(command):
+    if not shutil.which(command[0]):
+        raise ValueError("Каб прачытаць DjVu, патрэбная праграма DjVuLibre (пакет djvulibre-bin).")
+    return subprocess.check_output(command, stderr=subprocess.DEVNULL).decode("utf-8", "replace")
+
+
+def page_texts(original, first=1, last=None):
+    """The text of each page of a PDF or a DjVu, an empty string for a page with no text layer."""
+    if not is_djvu(original):
+        return pdf_text(original, first, last)
+    last = min(last or 10 ** 6, int(run_djvu(["djvused", str(original), "-e", "n"])))
+    with ThreadPoolExecutor(os.cpu_count()) as pool:
+        texts = pool.map(lambda number: run_djvu(["djvutxt", f"--page={number}", str(original)]),
+                         range(first, last + 1))
+        # DjVu ends a paragraph, a region and a column with signs of its own.
+        return [re.sub("[\x0b\x1d\x1f]", "\n\n", text).strip("\f\n") for text in texts]
+
+
+def extract(root, book, args):
+    if not args.pdf and "pdf" not in book:
+        raise ValueError("Пазнач арыгінал: --pdf шлях/да/кнігі.pdf.")
+    pdf = args.pdf or root / book["pdf"]
+    destination = args.output or root / "source" / "ocr"
+    first, last = 1, None
+    if args.chapter:
+        first, last = select_chapters(book, args.chapter)[0]["pdf_pages"]
+    pages = page_texts(pdf, first, last)
+    if not pages or (last is not None and len(pages) != last - first + 1):
+        raise ValueError("У PDF менш старонак, чым запытана.")
+    with pdf.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if (destination / "extraction.json").is_file():
+        previous = read_json(destination / "extraction.json")
+        if previous["pdf_sha256"] != digest:
+            raise ValueError("Для іншага PDF задай новую папку праз --output.")
+        index = {page["page"]: page for page in previous["pages"]}
+    else:
+        index = {}
+    destination.mkdir(parents=True, exist_ok=True)
+    # A page still to be read from its picture has no text layer, or one that is no good (`new --from-images`).
+    unread = {int(re.search(r"(\d+)\.", name)[1]) for source in (root / "source").glob("*.md")
+              for name in READ_PAGE.findall(source.read_text(encoding="utf-8")) if re.search(r"\d+\.", name)}
+    for number, content in enumerate(pages, first):
+        method = "text-layer"
+        if (not content.strip() or number in unread) and args.ocr_lang:
+            image = page_picture(pdf, number, "png", OCR_PIXELS)
+            content = subprocess.check_output(["tesseract", "stdin", "stdout", "-l", args.ocr_lang],
+                                              input=image).decode("utf-8")
+            method = "tesseract"
+        name = f"pdf-{number:04}.txt"
+        (destination / name).write_text(content, encoding="utf-8")
+        index[number] = {"page": number, "file": name, "method": method, "empty": not content.strip()}
+    write_json(destination / "extraction.json", {
+        "pdf": pdf.name, "pdf_sha256": digest,
+        "pages": [index[number] for number in sorted(index)],
+    })
+    print(f"Тэкст старонак {first}–{first + len(pages) - 1} запісаны ў {destination}")
+
+
+def normalize(value):
+    return " ".join(HE_VOWELS.sub("", BIDI.sub("", unicodedata.normalize(
+        "NFC", value
+    ))).replace("_", " ").casefold().split())
+
+
+def wikipedia_url(lang, title):
+    return f"https://{lang}.wikipedia.org/wiki/{quote(title.replace(' ', '_'))}"
+
+
+def api(host, **params):
+    url = f"https://{host}/w/api.php?" + urlencode({"format": "json", **params})
+    request = Request(url, headers={"User-Agent": USER_AGENT})
+    while True:
+        try:
+            with urlopen(request, timeout=12) as response:
+                result = json.load(response)
+            break
+        except HTTPError as exc:
+            # Wikimedia limits requests per IP, and agents often share one; it says how long to wait.
+            left = API_WAIT_BUDGET - API_WAITED[0]
+            if exc.code not in (429, 503) or left <= 0:
+                raise
+            told = exc.headers.get("Retry-After", "") if exc.headers else ""
+            wait = min(int(told) if told.isdigit() else 5, left)
+            time.sleep(wait)
+            API_WAITED[0] += wait
+    if "error" in result:
+        raise ValueError(f"Вікіпедыя адказала памылкай: {result['error'].get('code', 'невядомая')}.")
+    return result
+
+
+def wikidata_entity(qid):
+    entity = api("www.wikidata.org", action="wbgetentities", ids=qid,
+                 props="labels|descriptions|sitelinks", languages="be|en",
+                 sitefilter="bewiki")["entities"][qid]
+    be_title = entity.get("sitelinks", {}).get("bewiki", {}).get("title")
+    return {
+        "status": "wikidata" if "missing" not in entity else "missing",
+        "qid": qid,
+        "be_title": be_title,
+        "be_label": entity.get("labels", {}).get("be", {}).get("value"),
+        "description": next((desc["value"] for desc in entity.get("descriptions", {}).values()), None),
+        "be_url": wikipedia_url("be", be_title) if be_title else None,
+        "wikidata_url": f"https://www.wikidata.org/wiki/{qid}",
+    }
+
+
+def fetch_articles(lang, terms):
+    query = api(
+        f"{lang}.wikipedia.org", action="query", formatversion=2,
+        titles="|".join(terms), redirects=1, prop="langlinks|pageprops|description", lllang="be",
+    )["query"]
+    normalized = {row["from"]: row["to"] for row in query.get("normalized", [])}
+    redirects = {row["from"]: row["to"] for row in query.get("redirects", [])}
+    pages = {page["title"]: page for page in query["pages"]}
+    result = {}
+    for term in terms:
+        title = normalized.get(term, term)
+        result[term] = pages.get(redirects.get(title, title), {"missing": True})
+    return result
+
+
+def term_evidence(lang, term, page):
+    if QID.fullmatch(term):
+        return wikidata_entity(term)
+    host = f"{lang}.wikipedia.org"
+    props = page.get("pageprops", {})
+    if "missing" in page or "invalid" in page or "disambiguation" in props:
+        if "disambiguation" in props:
+            choices = api(host, action="query", formatversion=2, titles=page["title"],
+                          prop="links", plnamespace=0, pllimit=20)["query"]["pages"][0]
+            return {
+                "status": "ambiguous", "title": page["title"],
+                "source_url": wikipedia_url(lang, page["title"]),
+                "candidates": [{"title": row["title"], "url": wikipedia_url(lang, row["title"])}
+                               for row in choices.get("links", [])],
+            }
+        choices = api("www.wikidata.org", action="wbsearchentities", language=lang,
+                      uselang=lang, search=term, limit=5)["search"]
+        return {
+            "status": "candidates" if choices else "missing",
+            "candidates": [{"qid": row["id"], "label": row.get("label"),
+                            "description": row.get("description"),
+                            "url": f"https://www.wikidata.org/wiki/{row['id']}"}
+                           for row in choices],
+        }
+    title = page["title"]
+    be_title = title if lang == "be" else next(
+        (link["title"] for link in page.get("langlinks", []) if link["lang"] == "be"), None
+    )
+    qid = props.get("wikibase_item")
+    evidence = {"status": "article", "qid": qid, "be_title": be_title,
+                "be_url": wikipedia_url("be", be_title) if be_title else None}
+    if qid:
+        if be_title:
+            evidence["wikidata_url"] = f"https://www.wikidata.org/wiki/{qid}"
+        else:
+            evidence = wikidata_entity(qid)
+    evidence.update(title=title, source_url=wikipedia_url(lang, title))
+    if page.get("description"):
+        evidence["description"] = page["description"]
+    return evidence
+
+
+def lookup(root, book, args):
+    lang = args.lang or book["original_lang"]
+    if not LANG.fullmatch(lang):
+        raise ValueError(f"Няправільны код мовы: {lang}")
+    path = root / "wiki-cache.json"
+    cache = read_json(path) if path.exists() else {}
+    glossary = read_json(root / "glossary.json")
+    terms = list(dict.fromkeys(term.strip() for term in args.terms))
+    if any(not term or "|" in term for term in terms):
+        raise ValueError("Назва не можа быць пустой або мець знак |.")
+    pending = [term for term in terms if not args.offline
+               and (args.refresh or f"{lang}:{normalize(term)}" not in cache)]
+    titles = [term for term in pending if not QID.fullmatch(term)]
+    articles = {}
+    errors = {}
+    updates = {}
+    for start in range(0, len(titles), 40):
+        batch = titles[start:start + 40]
+        try:
+            articles.update(fetch_articles(lang, batch))
+        except (URLError, TimeoutError, ValueError) as exc:
+            errors.update(dict.fromkeys(batch, str(exc)))
+    for term in pending:
+        if term in errors:
+            continue
+        try:
+            updates[f"{lang}:{normalize(term)}"] = term_evidence(lang, term, articles.get(term))
+        except (URLError, TimeoutError, ValueError) as exc:
+            errors[term] = str(exc)
+    if updates:
+        # Refresh the cache before merging to keep entries added during network I/O.
+        latest = read_json(path) if path.exists() else {}
+        cache = latest | updates
+        write_json(path, cache)
+    results = []
+    for term in terms:
+        key = f"{lang}:{normalize(term)}"
+        approved = [entry for entry in glossary if entry["source_lang"] == lang
+                    and any(normalize(alias) == normalize(term)
+                            for alias in [entry["original"], *entry.get("aliases", [])])]
+        results.append({"term": term, "glossary": approved, "evidence": cache.get(key),
+                        **({"error": errors[term]} if term in errors else {})})
+    print(json.dumps(results, ensure_ascii=False, indent=2))
+    # A name nobody has found is an answer the translator works from, not a failure that stops the chapter.
+    if errors:
+        print("Сеткі няма або Вікіпедыя не адказала: адказ з гласарыя і кэша.", file=sys.stderr)
+    return 0
+
+
+def units(content, pattern):
+    marks = list(pattern.finditer(content))
+    return [(mark, content[mark.end():marks[i + 1].start() if i + 1 < len(marks) else len(content)].strip())
+            for i, mark in enumerate(marks)]
+
+
+def word_in(form, text):
+    return bool(re.search(r"(?<!\w)" + re.escape(normalize(form)) + r"(?!\w)", normalize(text)))
+
+
+def check_chapter(root, book, chapter, glossary):
+    source_path = root / chapter["source"]
+    translating = is_translation(book)
+    target = edition_text(root, book, chapter).read_text(encoding="utf-8")
+    translated = units(target, edition_mark(book))
+    actual = [mark[1] for mark, _ in translated]
+    errors = []
+    warnings = []
+    if source_path.exists():
+        original = units(source_path.read_text(encoding="utf-8"), SOURCE_MARK)
+        expected = [mark[1] for mark, _ in original]
+        if not expected or len(set(expected)) != len(expected):
+            errors.append("Пазнакі ў арыгінале паўтараюцца.")
+        if expected != actual:
+            errors.append(f"Блокі перакладу: {', '.join(actual)}. Чакаюцца: {', '.join(expected)}.")
+    else:
+        # A missing original is a fact about the book: check() says it once.
+        original, expected = [], actual
+    first, last = chapter.get("pdf_pages", [None, None])
+    prior = first
+    for mark, content in original:
+        if not content:
+            errors.append(f"{mark[1]}: пусты арыгінал.")
+        if first is None or mark[2] is None:
+            continue
+        start = int(mark[2])
+        end = int(mark[3] or mark[2])
+        if not first <= prior <= start <= end <= last:
+            errors.append(f"{mark[1]}: старонкі не па парадку або па-за главой.")
+        prior = start
+    source_blocks = {mark[1]: content for mark, content in original}
+    for number in READ_PAGE.findall(target):
+        errors.append(f"Старонка не прачытаная: {number}.")
+    for mark, block in translated if translating else ():
+        body = NOTE_DEF.split(block, maxsplit=1)[0].strip()
+        if not body:
+            errors.append(f"{mark[1]}: пусты пераклад.")
+        original_block = source_blocks.get(mark[1], "")
+        for entry in glossary:
+            if not entry.get("check") or entry["source_lang"] != book["original_lang"]:
+                continue
+            if not any(word_in(form, original_block) for form in
+                       [entry["original"], *entry.get("aliases", [])]):
+                continue
+            if not any(word_in(form, body) for form in
+                       [entry["belarusian"], *entry.get("forms", [])]):
+                warnings.append(f"{mark[1]}: у арыгінале ёсць «{entry['original']}», а ў перакладзе няма "
+                                f"ніводнай формы «{entry['belarusian']}» з гласарыя.")
+    definitions = NOTE_DEF.findall(target)
+    references = set(NOTE.findall(NOTE_DEF.sub("", target)))
+    for label in sorted({label for label in definitions if definitions.count(label) > 1}):
+        errors.append(f"Тэкст зноскі [^{label}] паўтараецца.")
+    for label in sorted(references ^ set(definitions)):
+        errors.append(f"Няпоўная зноска: {label}.")
+    kept = NOTE_DEF.findall("\n".join(source_blocks.values())) if translating else []
+    for label in dict.fromkeys([*chapter.get("original_notes", []), *kept]):
+        if label not in references.intersection(definitions):
+            errors.append(f"Прапушчаная зноска арыгінала: {label}.")
+    for number, line in enumerate(target.splitlines(), 1):
+        if "\ufffd" in line or edition_lang(book) == "be" and re.search(r"[ИиЩщЪъ]", line):
+            warnings.append(f"Радок {number}: падазроны сімвал.")
+        # Markdown carries the image for a reader who cannot see it: a few words are a label, not a description.
+        # A book only built keeps the words it came with.
+        for image in IMAGE.finditer(line) if translating else ():
+            if len(image["alt"].split()) < ALT_WORDS:
+                warnings.append(f"Радок {number}: апісанне выявы карацейшае за {ALT_WORDS} слоў ({image['path']}).")
+    return len(expected), errors, warnings
+
+
+def check(root, book, chapters, only_translated=False):
+    """Check the chapters given; for the whole book mid-way (`only_translated`) the ones not yet translated wait."""
+    glossary = read_json(root / "glossary.json")
+    failed = False
+    waiting = [chapter["id"] for chapter in chapters if not edition_text(root, book, chapter).exists()]
+    if waiting and only_translated:
+        print(f"Яшчэ не перакладзеныя: {', '.join(waiting)}.", file=sys.stderr)
+        chapters = [chapter for chapter in chapters if chapter["id"] not in waiting]
+    elif waiting:
+        what = "перакладу" if is_translation(book) else "тэксту"
+        print(f"Няма {what}: {', '.join(waiting)}.", file=sys.stderr)
+        return 1
+    for chapter in chapters:
+        count, errors, warnings = check_chapter(root, book, chapter, glossary)
+        print(f"{chapter['id']}: блокаў {count}, памылак {len(errors)}, заўваг {len(warnings)}.")
+        for line in errors + warnings:
+            print(f"  {line}", file=sys.stderr)
+        failed |= bool(errors)
+    unchecked = [chapter for chapter in chapters if not (root / chapter["source"]).exists()]
+    if unchecked:
+        scope = "" if len(unchecked) == len(chapters) else f" для {len(unchecked)} з {len(chapters)} глаў"
+        print(f"Арыгінала няма{scope}: блокі і гласарый не звераныя з ім.", file=sys.stderr)
+    return int(failed)
+
+
+def facts(root, book, args):
+    """Return evidence and aligned passages for facts selected by the editor."""
+    path = root / "facts.json"
+    chapters = select_chapters(book, args.chapter)
+    if not path.exists():
+        print("Для гэтай кнігі яшчэ няма праверак фактаў (facts.json).", file=sys.stderr)
+        return 1
+    records = read_json(path)
+    if not isinstance(records, list):
+        raise ValueError("У facts.json павінен быць спіс запісаў.")
+
+    results = []
+    for chapter in chapters:
+        entries = [record for record in records if record["chapter"] == chapter["id"]]
+        if not entries:
+            continue
+        source = (root / chapter["source"]).read_text(encoding="utf-8")
+        translation = (root / chapter["translation"]).read_text(encoding="utf-8")
+        original = {mark[1]: (mark, body) for mark, body in units(source, SOURCE_MARK)}
+        translated = {mark[1]: body for mark, body in units(translation, TARGET_MARK)}
+        for record in entries:
+            block = record["block"]
+            label = f"{chapter['id']}/{block}"
+            if block not in original or block not in translated:
+                raise ValueError(f"{label}: блока, у якім гэты факт, няма ў арыгінале або ў перакладзе.")
+            status = record["status"]
+            if status not in {"confirmed", "probable", "open"}:
+                raise ValueError(f"{label}: невядомы статус {status}.")
+            sources = record["sources"]
+            if not isinstance(sources, list) or any(
+                not isinstance(url, str) or not url.startswith("https://") for url in sources
+            ):
+                raise ValueError(f"{label}: у sources павінен быць спіс HTTPS-спасылак.")
+            if status != "open" and not sources:
+                raise ValueError(f"{label}: для статусу {status} патрэбна крыніца.")
+            mark, source_body = original[block]
+            target_body = NOTE_DEF.split(translated[block], maxsplit=1)[0].strip()
+            stale = [
+                field for field, body in (("source_quote", source_body), ("translation_quote", target_body))
+                if record.get(field) and normalize(record[field]) not in normalize(body)
+            ]
+            if args.pending and status == "confirmed" and not stale:
+                continue
+            results.append({
+                **record,
+                "pdf_pages": [int(mark[2]), int(mark[3] or mark[2])] if mark[2] else None,
+                "stale_quotes": stale,
+                "source_context": source_body,
+                "translation_context": target_body,
+            })
+    unknown = {record["chapter"] for record in records} - {entry["id"] for entry in book["chapters"]}
+    if unknown:
+        raise ValueError(f"Невядомыя главы ў facts.json: {', '.join(sorted(unknown))}.")
+    print(json.dumps(results, ensure_ascii=False, indent=2))
+    return int(any(record["stale_quotes"] for record in results))
+
+
+def edition_metadata(book):
+    """Pandoc metadata: the title page in Belarusian, the file properties name the author in the original.
+    A book that is only built says nothing of translation and stays in its own language."""
+    author = book["author"]
+    if not isinstance(author, dict) or not {"name", "be", "file_as"} <= author.keys():
+        raise ValueError("У book.json у author павінны быць name (імя ў арыгінале), be і file_as.")
+    lang = edition_lang(book)
+    metadata = {"title": shown_title(book, book)}
+    if shown_author(book):
+        metadata |= {"author": shown_author(book), "author-meta": author["name"]}
+    metadata["lang"] = lang
+    if lang == "be":
+        metadata["toc-title"] = "Змест"
+    if not is_translation(book):
+        return metadata
+    if not book.get("model"):
+        raise ValueError("У book.json няма model: упішы назву мадэлі, якая перакладала, або хаця б ChatGPT ці Claude.")
+    # Every edition is labelled: on the title page a reader sees and as the translator in the file's metadata.
+    return metadata | {"subtitle": f"Нейрапераклад: {book['model']}",
+                       "contributor": [{"text": book["model"], "role": "trl"}]}
+
+
+def describe_opf(opf, book):
+    """Name the author in the original in an EPUB package, with the Belarusian form and the original title."""
+    author, text = book["author"], lambda value: escape(value, quote=False)
+    if not shown_author(book):
+        return opf
+    # The author comes first; Pandoc may have made the name's apostrophe round, so the name itself is not matched.
+    creator = re.compile(r"<dc:creator([^>]*)>[^<]*</dc:creator>")
+    match = creator.search(opf)
+    if not match:
+        raise ValueError("У метаданых EPUB няма аўтара, таму няма куды дапісаць яго імя ў арыгінале.")
+    if 'version="3.0"' not in opf:
+        attributes = match[1] + (f' opf:file-as="{escape(author["file_as"])}"' if author["file_as"] else "")
+        return opf[:match.start()] + f"<dc:creator{attributes}>{text(author['name'])}</dc:creator>" + opf[match.end():]
+    opf = opf[:match.start()] + f"<dc:creator{match[1]}>{text(author['name'])}</dc:creator>" + opf[match.end():]
+    meta = []
+    if creator_id := re.search(r'id="([^"]+)"', match[1]):
+        if is_translation(book):
+            meta.append(f'<meta refines="#{creator_id[1]}" property="alternate-script" xml:lang="be">'
+                        f'{text(author["be"])}</meta>')
+        if author["file_as"]:
+            meta.append(f'<meta refines="#{creator_id[1]}" property="file-as">{text(author["file_as"])}</meta>')
+    title_id = re.search(r'<dc:title id="([^"]+)"', opf)
+    if title_id and book.get("original_title") and is_translation(book):
+        meta.append(f'<meta refines="#{title_id[1]}" property="alternate-script" xml:lang="{book["original_lang"]}">'
+                    f'{text(book["original_title"])}</meta>')
+    end = re.search(r"\n([ \t]*)</metadata>", opf)
+    lines = "".join(f"\n{end[1]}  {line}" for line in meta)
+    return opf[:end.start()] + lines + opf[end.start():]
+
+
+def describe_notes(xhtml):
+    """Make the notes section of endnotes.lua back matter: one list, each note an <li epub:type="endnote">.
+
+    Not <aside epub:type="footnote">: some readers (MOBI eBooks Reader on Windows) then lose the link's target and
+    open the notes at their start. A list of endnotes is what every reader tried finds by id.
+    """
+    if 'epub:type="endnotes"' not in xhtml:
+        return xhtml
+    xhtml = xhtml.replace('<body epub:type="bodymatter">', '<body epub:type="backmatter">', 1)
+    note = r'<div id="(n\d+)"[^>]*epub:type="footnote"[^>]*>(.*?)</div>'
+    items = re.findall(note, xhtml, flags=re.S)
+    first = re.search(note, xhtml, flags=re.S).start()
+    last = list(re.finditer(note, xhtml, flags=re.S))[-1].end()
+    notes = "".join(f'<li id="{id}" epub:type="endnote">{body}</li>\n' for id, body in items)
+    # The note's own number links back to the text, so the list shows no second number.
+    return (xhtml[:first] + '<ol class="notes" style="list-style: none; margin: 0; padding: 0">\n' + notes + "</ol>"
+            + xhtml[last:])
+
+
+def describe_epub(path, book):
+    with zipfile.ZipFile(path) as epub:
+        items = [(info, epub.read(info)) for info in epub.infolist()]
+    with zipfile.ZipFile(path, "w") as epub:
+        for info, data in items:
+            if info.filename.endswith(".opf"):
+                data = describe_opf(data.decode("utf-8"), book).encode("utf-8")
+            elif info.filename.endswith(".xhtml"):
+                data = describe_notes(data.decode("utf-8"))
+                if info.filename.endswith("nav.xhtml") and edition_lang(book) == "be":
+                    # Pandoc names the landmarks in English whatever the book's language; readers show them in menus.
+                    for english, belarusian in EPUB_LANDMARKS.items():
+                        data = data.replace(f">{english}</a>", f">{belarusian}</a>")
+                data = data.encode("utf-8")
+            epub.writestr(info, data, compress_type=info.compress_type)
+
+
+EPUB_LANDMARKS = {"Cover": "Вокладка", "Title Page": "Тытульная старонка", "Table of Contents": "Змест"}
+
+
+def build(root, book, args):
+    chapters = select_chapters(book, args.chapter)
+    if args.through:
+        last = select_chapters(book, args.through)[0]
+        chapters = chapters[:chapters.index(last) + 1]
+    elif not args.chapter and (left := book_status(root, book)["next"]):
+        # The full edition waits for the last block; status counts them, no field in book.json says it by hand.
+        done = "Перакладзена" if is_translation(book) else "Прачытана"
+        raise ValueError(f"{done} не ўсё: наступная глава — {left}. Каб сабраць кнігу да пэўнай главы, дадай --through <глава>.")
+    # The formats the person asked for are kept in the book, so every chapter and every new chat builds the same.
+    formats = parse_formats(args.formats or book.get("formats"))
+    if check(root, book, chapters):
+        return 1
+    metadata = edition_metadata(book)
+    if is_translation(book) and any((root / chapter["source"]).exists() for chapter in chapters):
+        record_hashes(root, book, chapters)
+        write_json(root / "book.json", book)
+    release = book.get("release", {})
+    # The book so far is the edition in the making: it carries the edition's name, only one chapter alone does not.
+    stem = release.get("filename", book["id"]) + (f"-{args.chapter}" if args.chapter else "")
+    # The book so far wears the edition's cover and metadata from the first chapter on; one chapter alone is a draft.
+    one_chapter = bool(args.chapter)
+    if one_chapter:
+        release = {}
+    translator = metadata.get("contributor", [])
+    metadata.update(release.get("metadata", {}))
+    if translator:
+        metadata["contributor"] = [entry for entry in metadata["contributor"] if entry.get("role") != "trl"]
+        metadata["contributor"] += translator
+    # The cover says what the title page says, before the title page adds how far the translation goes.
+    cover_words = {"title": metadata["title"], "author": metadata.get("author", ""),
+                   "label": metadata.get("subtitle", "")}
+    scope = None
+    if args.chapter:
+        pilot = chapters[0].get("pilot") and is_translation(book)
+        scope = "Пробны пераклад" if pilot else shown_title(book, chapters[0])
+    elif args.through:
+        title = shown_title(book, chapters[-1])
+        if edition_lang(book) != "be":
+            scope = f"1–{len(chapters)} / {len(book['chapters'])}"
+        elif not title:
+            scope = f"Главы 1–{len(chapters)} з {len(book['chapters'])}"
+        elif is_translation(book):
+            scope = f"Пераклад да главы «{title}» уключна"
+        else:
+            scope = f"Да главы «{title}» уключна"
+        scope = chapters[-1].get("preview_subtitle", scope)
+    if scope:
+        # A Markdown hard line break: the scope and the label on two lines of the title page.
+        metadata["subtitle"] = "\\\n".join(filter(None, [scope, metadata.get("subtitle")]))
+    header = "---\n" + "\n".join(
+        f"{key}: {json.dumps(value, ensure_ascii=False)}" for key, value in metadata.items()
+    ) + "\n---\n\n"
+    contents = []
+    for chapter in chapters:
+        draft = edition_text(root, book, chapter).read_text(encoding="utf-8")
+        # Note labels are local to each chapter while drafting.
+        if len(chapters) > 1:
+            draft = NOTE.sub(lambda m: f"[^{chapter['id']}-{m[1]}]", draft)
+        contents.append(re.sub(r"\n\n\n+", "\n\n", edition_mark(book).sub("", draft)).strip())
+    if release.get("cover") and (credit := release.get("cover_credit")):
+        contents.append(credit)
+    destination = args.output or root / "dist"
+    destination.mkdir(parents=True, exist_ok=True)
+    # Each format needs its own tools and is built on its own: a missing XeLaTeX costs the PDF, never the chapter.
+    # Without a cover in book.json the book gets a cover of words, which needs tools of its own.
+    losses, missing = {}, set()  # tool → what the person will not get without it
+    for name in formats:
+        if tool := first_missing(FORMAT_TOOLS[name]):
+            losses.setdefault(tool, []).append(FORMAT_NAMES[name])
+            missing.add(name)
+    with_cover = [] if one_chapter else [name for name in BOUND_FORMATS if name in formats and name not in missing]
+    if with_cover and release.get("cover") and not (root / release["cover"]).is_file():
+        # A cover removed or renamed costs the cover, not the edition: the book gets the cover of words.
+        print(f"Няма файла вокладкі {release['cover']}: будзе вокладка з назвай.", file=sys.stderr)
+        release = {key: value for key, value in release.items() if key not in ("cover", "cover_credit")}
+    if not release.get("cover"):
+        for name in list(with_cover):
+            if tool := first_missing(COVER_TOOLS[name]):
+                losses.setdefault(tool, []).append(f"вокладкі ў {FORMAT_NAMES[name]}")
+                with_cover.remove(name)
+    for tool, lost in losses.items():
+        listed = " і ".join([", ".join(lost[:-1]), lost[-1]] if len(lost) > 1 else lost)
+        print(f"Няма {TOOL_NAMES[tool]}: не будзе {listed}.", file=sys.stderr)
+    failed = False
+    with tempfile.TemporaryDirectory(prefix=".build-", dir=destination) as tmp:
+        stage = Path(tmp)
+        markdown = stage / f"{stem}.md"
+        markdown.write_text(header + "\n\n".join(contents) + "\n", encoding="utf-8")
+        built = [markdown] if "md" in formats else []
+        covers = {}
+        if release.get("cover"):
+            covers = {name: root / release["cover"] for name in with_cover}
+        elif with_cover:
+            try:
+                covers = text_cover(cover_words, book.get("pdf_font", PDF_FONT), stage / "cover", with_cover)
+            except subprocess.CalledProcessError as exc:
+                print(f"Вокладка не атрымалася, кніга будзе без яе: {explain(exc)}", file=sys.stderr)
+                failed = True
+        builders = {"epub": build_epub, "pdf": build_pdf}
+        for name in BOUND_FORMATS:
+            if name not in formats or name in missing:
+                continue
+            try:
+                built.append(builders[name](root, book, release, args, markdown, stage / f"{stem}.{name}",
+                                            covers.get(name)))
+            except subprocess.CalledProcessError as exc:
+                print(f"{name.upper()} не сабраўся: {explain(exc)}", file=sys.stderr)
+                failed = True
+        # The Markdown links its images; EPUB and PDF carry them inside.
+        if "md" in formats and not args.chapter:
+            for name in book.get("assets", []):
+                asset = stage / name
+                asset.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(root / name, asset)
+                built.insert(0, asset)
+        for path in built:
+            final = destination / path.relative_to(stage)
+            final.parent.mkdir(parents=True, exist_ok=True)
+            path.chmod(0o644)
+            path.replace(final)
+            print(final)
+    return int(failed)
+
+
+def first_missing(tools):
+    return next((tool for tool in tools if not shutil.which(tool)), None)
+
+
+def parse_formats(value):
+    """`md,epub` from the command line, or the list kept in book.json; all formats when nothing was asked."""
+    value = value or list(FORMAT_TOOLS)
+    names = value.split(",") if isinstance(value, str) else value
+    formats = [name.strip() for name in names if name.strip()]
+    unknown = sorted(set(formats) - FORMAT_TOOLS.keys())
+    if unknown:
+        raise ValueError(f"Невядомы фармат: {', '.join(unknown)}. Можна: {', '.join(FORMAT_TOOLS)}.")
+    if not formats:
+        raise ValueError(f"Не названы ніводны фармат. Можна: {', '.join(FORMAT_TOOLS)}.")
+    return formats
+
+
+def pandoc_base(root, markdown):
+    # The alt text is the image described for a reader without it, never a caption under it.
+    return ["pandoc", "--from=markdown-implicit_figures", f"--data-dir={ROOT / 'pandoc'}", f"--resource-path={root}",
+            str(markdown)]
+
+
+TEX_SPECIAL = {"\\": r"\textbackslash{}", "&": r"\&", "%": r"\%", "$": r"\$", "#": r"\#", "_": r"\_",
+               "{": r"\{", "}": r"\}", "~": r"\textasciitilde{}", "^": r"\textasciicircum{}"}
+
+
+def tex_text(value):
+    """Text as TeX prints it, whatever signs it has."""
+    return "".join(TEX_SPECIAL.get(char, char) for char in value)
+
+
+# The cover of words: the author, the title and the label on an A5 page of one colour, no margins.
+# A long title takes a smaller size, the line keeping its width; one too long even for the smallest is scaled
+# down to fit, never cut.
+TEXT_COVER = r"""\documentclass{article}
+\usepackage{fontspec,xcolor,graphicx}
+\usepackage[a5paper,margin=0mm]{geometry}
+\setmainfont{<font>}
+\pagestyle{empty}
+\pagecolor[RGB]{38,57,74}
+\color[RGB]{245,240,228}
+\newsavebox\belbooktitle
+\newdimen\belbookline\belbookline=112mm
+\newdimen\belbooktitlemax\belbooktitlemax=105mm
+\begin{document}
+\centering
+\vspace*{32mm}
+\parbox{\belbookline}{\centering\fontsize{14}{18}\selectfont <author>}\par
+\vfill
+\def\belbooksettitle#1#2{\sbox\belbooktitle{\parbox{\belbookline}{\centering\fontsize{#1}{#2}\selectfont\bfseries
+<title>}}}
+\def\belbooktall{\ifdim\dimexpr\ht\belbooktitle+\dp\belbooktitle\relax>\belbooktitlemax}
+\belbooksettitle{30}{37}
+\belbooktall\belbooksettitle{24}{30}\fi
+\belbooktall\belbooksettitle{19}{24}\fi
+\belbooktall\belbooksettitle{15}{19}\fi
+\belbooktall\resizebox*{!}{\belbooktitlemax}{\usebox\belbooktitle}\else\usebox\belbooktitle\fi\par
+\vfill
+\parbox{\belbookline}{\centering\fontsize{10}{13}\selectfont <label>}\par
+\vspace*{16mm}
+\end{document}
+"""
+
+
+def text_cover(words, font, folder, formats):
+    """A cover made of the book's own words: a page for the PDF and its picture for the EPUB (COVER_TOOLS)."""
+    folder.mkdir()
+    values = {"<font>": font} | {f"<{key}>": tex_text(value) for key, value in words.items()}
+    (folder / "cover.tex").write_text(re.sub("|".join(values), lambda m: values[m[0]], TEXT_COVER),
+                                      encoding="utf-8")
+    subprocess.run(["xelatex", "-interaction=nonstopmode", "-halt-on-error", "cover.tex"], cwd=folder,
+                   check=True, capture_output=True)
+    covers = {"pdf": folder / "cover.pdf"}
+    if "epub" in formats:
+        subprocess.run(["pdftoppm", "-png", "-r", "200", "-singlefile", "cover.pdf", "cover"], cwd=folder,
+                       check=True, capture_output=True)
+        covers["epub"] = folder / "cover.png"
+    return {name: covers[name] for name in formats}
+
+
+def contents_page(markdown, depth=2):
+    """A page of contents down to `depth` levels below the chapter, unless it would list one line."""
+    headings = re.findall(rf"^#{{1,{depth + 1}}} ", markdown.read_text(encoding="utf-8"), re.M)
+    return ["--toc"] if len(headings) > 1 else []
+
+
+def build_epub(root, book, release, args, markdown, epub, cover=None):
+    split = 1 if args.chapter else 2
+    epub_options = []
+    if cover:
+        epub_options.append(f"--epub-cover-image={cover}")
+    if release.get("epub_chapters_at_top"):
+        epub_options.append("--shift-heading-level-by=-1")
+        split = 1
+    epub_format = release.get("epub_format", "epub3")
+    # A printed page keeps its footnotes; an e-reader gets them at the end, each in a pop-up.
+    subprocess.run([*pandoc_base(root, markdown), f"--to={epub_format}", *contents_page(markdown), f"--split-level={split}",
+                    "--lua-filter=endnotes.lua", *epub_options, "-o", str(epub)],
+                   check=True)
+    describe_epub(epub, book)
+    return epub
+
+
+# An image is at most 0.7 of the text height: a chapter heading never leaves a page, and the image under it fits.
+# Pandoc fits an image to the whole text height (\pandocbounded since 3.2, \maxheight before); a heading may not
+# end a page, so it went over to the next page with the image and left the chapter's first page empty.
+PDF_IMAGE_HEIGHT = (
+    r"\makeatletter"
+    r"\newdimen\belbookimageheight\belbookimageheight=0.7\textheight"
+    r"\@ifundefined{pandocbounded}{}{\renewcommand*\pandocbounded[1]{"
+    r"\sbox\pandoc@box{#1}"
+    r"\Gscale@div\@tempa{\belbookimageheight}{\dimexpr\ht\pandoc@box+\dp\pandoc@box\relax}"
+    r"\Gscale@div\@tempb{\linewidth}{\wd\pandoc@box}"
+    r"\ifdim\@tempb\p@<\@tempa\p@\let\@tempa\@tempb\fi"
+    r"\ifdim\@tempa\p@<\p@\scalebox{\@tempa}{\usebox\pandoc@box}\else\usebox{\pandoc@box}\fi}}"
+    r"\def\maxheight{\ifdim\Gin@nat@height>\belbookimageheight\belbookimageheight\else\Gin@nat@height\fi}"
+    r"\makeatother"
+)
+
+
+def gif_to_png(data):
+    """The first frame of a GIF as a PNG on white: old pages keep their pictures in GIF, XeLaTeX reads none."""
+    def table(at, flags):
+        size = 3 * 2 ** ((flags & 7) + 1) if flags & 0x80 else 0
+        return [data[i:i + 3] for i in range(at, at + size, 3)], at + size
+
+    colours, at = table(13, data[10])
+    clear = None
+    while data[at] != 0x2C:
+        if data[at] != 0x21:
+            raise ValueError("GIF")
+        if data[at + 1] == 0xF9 and data[at + 3] & 1:
+            clear = data[at + 6]
+        at += 2
+        while data[at]:
+            at += data[at] + 1
+        at += 1
+    width, height = (int.from_bytes(data[at + i:at + i + 2], "little") for i in (5, 7))
+    flags = data[at + 9]
+    own, at = table(at + 10, flags)
+    colours, code_size = own or colours, data[at]
+    at += 1
+    packed = bytearray()
+    while data[at]:
+        packed += data[at + 1:at + 1 + data[at]]
+        at += data[at] + 1
+    # LZW, codes growing from code_size + 1 to 12 bits.
+    reset, pixels, bits, held, at = 2 ** code_size, bytearray(), 0, 0, 0
+    codes, size, last = [], code_size + 1, None
+    while len(pixels) < width * height:
+        while held < size:
+            bits |= packed[at] << held
+            held += 8
+            at += 1
+        code, bits, held = bits & (2 ** size - 1), bits >> size, held - size
+        if code == reset or not codes:
+            codes, size, last = [bytes([i]) for i in range(reset)] + [b"", b""], code_size + 1, None
+            if code == reset:
+                continue
+        if code == reset + 1:
+            break
+        if last is None and code >= len(codes):
+            raise ValueError("GIF")
+        word = codes[code] if code < len(codes) else last + last[:1]
+        pixels += word
+        if last is not None and len(codes) < 4096:
+            codes.append(last + word[:1])
+        if len(codes) == 2 ** size and size < 12:
+            size += 1
+        last = word
+    if len(pixels) < width * height or not width * height:
+        raise ValueError("GIF")
+    order = [row for start, step in ((0, 8), (4, 8), (2, 4), (1, 2)) for row in range(start, height, step)] \
+        if flags & 0x40 else range(height)
+    colours = [b"\xff\xff\xff" if i == clear else colour for i, colour in enumerate(colours)]
+    rows = [b""] * height
+    for index, row in enumerate(order):
+        rows[row] = b"\0" + b"".join(colours[pixel] for pixel in pixels[index * width:(index + 1) * width])
+
+    def chunk(name, body):
+        return len(body).to_bytes(4, "big") + name + body + zlib.crc32(name + body).to_bytes(4, "big")
+
+    head = width.to_bytes(4, "big") + height.to_bytes(4, "big") + b"\x08\x02\0\0\0"
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", head) + chunk(b"IDAT", zlib.compress(b"".join(rows))) + \
+        chunk(b"IEND", b"")
+
+
+def printable(root, markdown, copy):
+    """The text without the images XeLaTeX cannot print: one such image would cost the whole PDF."""
+    lost, redrawn = [], {}
+
+    def keep(match):
+        path = root / unquote(match["path"])
+        if not path.is_file() or path.suffix.lower() == ".svg" and shutil.which("rsvg-convert") or \
+                image_type(path.read_bytes()[:16]) in (".png", ".jpg", ".pdf"):
+            return match[0]
+        try:
+            if path not in redrawn:
+                picture = gif_to_png(path.read_bytes())
+                redrawn[path] = f"redrawn/{len(redrawn) + 1}.png"
+                (copy.parent / "redrawn").mkdir(exist_ok=True)
+                (copy.parent / redrawn[path]).write_bytes(picture)
+            return f"![{match['alt']}]({redrawn[path]})"
+        except (ValueError, IndexError):  # broken, or no GIF at all
+            lost.append(path.name)
+            return ""
+
+    text = IMAGE.sub(keep, markdown.read_text(encoding="utf-8"))
+    if not lost and not redrawn:
+        return markdown
+    if lost:
+        print(f"У PDF не будзе выяў, якіх XeLaTeX не друкуе: {', '.join(lost)}.", file=sys.stderr)
+    copy.write_text(text, encoding="utf-8")
+    return copy
+
+
+def build_pdf(root, book, release, args, markdown, pdf, cover=None):
+    stage = pdf.parent
+    env = os.environ | {"XDG_CACHE_HOME": str(stage / "cache")}
+    # A `#` heading is a part only in a book that has parts (book.json `parts`); in any other it is a chapter.
+    division = "part" if book.get("parts") else "chapter"
+    options = ["-V", "documentclass=article"] if args.chapter else [
+        "-V", "documentclass=book", "-V", "classoption=oneside",
+        "-V", "classoption=openany",
+        f"--top-level-division={division}", *contents_page(markdown, book.get("pdf_toc_depth", 2)),
+    ]
+    if not args.chapter and (toc_depth := book.get("pdf_toc_depth")) is not None:
+        options.extend([f"--toc-depth={toc_depth}", "-V", "hyperrefoptions=bookmarksdepth=2"])
+    geometry = "margin=17mm" if args.chapter else "hmargin=17mm,vmargin=15mm"
+    pdf_header = (r"\usepackage{ragged2e}"
+                  r"\AtBeginDocument{\RaggedRight}\interfootnotelinepenalty=10000")
+    if not args.chapter and "pdf_font" in book:
+        pdf_header += (
+            r"\usepackage{etoolbox}\makeatletter"
+            r"\patchcmd{\l@chapter}{\nobreak\hfil}{\nobreak\hspace{.75em}\hfil}{}{}"
+            r"\patchcmd{\l@part}{\hfil}{\nobreak\hspace{.75em}\hfil}{}{}"
+            r"\patchcmd{\l@chapter}{\rightskip\@pnumwidth}{\rightskip 2.2em}{}{}"
+            r"\makeatother\AtBeginDocument{\raggedright}"
+        )
+    if not args.chapter and (running_font := book.get("pdf_running_font")):
+        pdf_header += (
+            r"\usepackage{fancyhdr,truncate}"
+            rf"\newfontfamily\bookrunningfont{{{running_font}}}"
+            r"\fancypagestyle{bookrunning}{"
+            r"\fancyhf{}\renewcommand{\headrulewidth}{0pt}"
+            r"\fancyhead[L]{\small\bookrunningfont"
+            r"\nouppercase{\truncate{.84\headwidth}{\leftmark}}}"
+            r"\fancyhead[R]{\small\bookrunningfont\thepage}}"
+            r"\AtBeginDocument{\pagestyle{bookrunning}}"
+        )
+    if not args.chapter:
+        # The head names the chapter; pages between the contents and the first chapter belong to neither.
+        pdf_header += (r"\let\belbooktoc\tableofcontents"
+                       r"\renewcommand{\tableofcontents}{\belbooktoc\clearpage\markboth{}{}}")
+    pdf_header += PDF_IMAGE_HEIGHT
+    if cover:
+        cover_file = stage / f"cover-page{Path(cover).suffix}"
+        shutil.copyfile(cover, cover_file)
+        # LaTeX reads a backslash as a command, so a Windows path goes in with forward slashes.
+        cover_tex = cover_file.as_posix()
+        # The cover fills the first page: scaled by the larger of the two ratios, never stretched; what falls
+        # outside the page is cut by the page edge, so no white frame is left on either side.
+        pdf_header += (
+            r"\usepackage{graphicx,eso-pic}\makeatletter\newsavebox\belbookcover\AtBeginDocument{"
+            rf"\sbox\belbookcover{{\includegraphics{{\detokenize{{{cover_tex}}}}}}}"
+            r"\Gscale@div\@tempa{\paperwidth}{\wd\belbookcover}"
+            r"\Gscale@div\@tempb{\paperheight}{\ht\belbookcover}"
+            r"\ifdim\@tempb\p@>\@tempa\p@\let\@tempa\@tempb\fi"
+            r"\edef\belbookcoverscale{\@tempa}"
+            r"\begin{titlepage}"
+            r"\AddToShipoutPictureBG*{\AtPageCenter{\makebox[0pt]{\raisebox{-.5\height}{"
+            r"\scalebox{\belbookcoverscale}{\usebox\belbookcover}}}}}"
+            r"\null\end{titlepage}}\makeatother"
+        )
+    markdown = printable(root, markdown, stage / "pdf.md")
+    pdf_font = book.get("pdf_font", PDF_FONT)
+    subprocess.run([*pandoc_base(root, markdown), f"--resource-path={root}{os.pathsep}{stage}", "--pdf-engine=xelatex", "-V", f"mainfont={pdf_font}",
+                    "-V", "papersize=a5", "-V", f"geometry:{geometry}",
+                    "-V", f"header-includes={pdf_header}",
+                    *options, "-o", str(pdf)], check=True, env=env)
+    return pdf
+
+
+# --- A new book from any input -------------------------------------------------------------------------------
+#
+# Every input becomes the same thing: sections, each a title and its paragraphs (with the PDF page where there is
+# one). The sections become chapters, a long chapter becomes parts, and the paragraphs become marked blocks in
+# source/<chapter>.<lang>.md, the text the translator works from block by block.
+
+BLOCK_CHARS = 1500
+PART_CHARS = 30000  # about fifteen pages of a book
+CHAPTER_LINE = re.compile(
+    r"^(?:#{1,2}\s+.+|(?:chapter|part|book|kapitel|rozdział|rozdzial|глава|часть|раздзел|частка|разьдзел|פרק)"
+    r"\s+[\w.-]+.{0,80})$", re.I)
+PAGE_IMAGE = "<!-- read-page: {} -->"
+# The long side of a page image: enough to read small print, whatever page size the file declares.
+PAGE_PIXELS = 2200
+OCR_PIXELS = 3500  # Tesseract reads an A4 page best at 300 dpi
+READ_PAGE = re.compile(r"<!-- read-page: (\S+) -->")
+STATE_FILES = {"book.json", "glossary.json", "STYLE.md", "facts.json", "wiki-cache.json", "NOTES.md"}
+STATE_FOLDERS = {"chapters", "source", "assets"}
+READERS = {".pdf", ".djvu", ".djv", ".epub", ".docx", ".txt", ".md", ".markdown", ".html", ".htm", ".xhtml"}
+READABLE = "PDF, DjVu, EPUB, DOCX, TXT, MD, HTML"
+ARCHIVES = {".zip"}
+
+
+# Signs the reader leaves in a paragraph until it is Markdown: private characters no text has, so that escaping
+# the text's own `*` and `[` cannot touch them.
+EM, EM_END, STRONG, STRONG_END, BREAK, LINK, LINK_END = map(chr, range(0xE010, 0xE017))
+SUPERSCRIPT = str.maketrans("0123456789+-−", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁻")
+INLINE = {"i": (EM, EM_END), "em": (EM, EM_END), "b": (STRONG, STRONG_END), "strong": (STRONG, STRONG_END)}
+# What a link to a note, or back from one, consists of: a number, a sign or an arrow.
+NOTE_LINK = re.compile(r"[\[({]?\s*(?:\d{1,4}|[*†‡§]{1,4}|[a-zа-яіў]|[↩↑⇑←^]\ufe0e?)\s*[\])}]?\.?", re.I)
+VERSE_LINE = 90  # a longer line before <br> is a paragraph, not verse
+
+
+def as_text(paragraph):
+    """A paragraph's own words on one line, for a title."""
+    line = NOTE.sub("", NOTE_DEF.split(paragraph, maxsplit=1)[0]).strip().split("\n")[0]
+    return " ".join(re.sub(f"[{EM}-{LINK_END}]", " ", line).lstrip("# ").split())
+
+
+def signs_to_markdown(text):
+    for on, off, sign in ((EM, EM_END, "*"), (STRONG, STRONG_END, "**")):
+        text = re.sub(f"{off}(\\s*){on}", r"\1", text)
+        text = re.sub(f"{on}(\\s*){off}", r"\1", text)
+        text = re.sub(f"{on}(\\s+)", rf"\1{on}", text)
+        text = re.sub(f"(\\s+){off}", rf"{off}\1", text)
+        text = text.replace(on, sign).replace(off, sign)
+    return "\n".join(re.sub(r"(\S) {2,}", r"\1 ", line) for line in text.replace(BREAK, "\\\n").split("\n"))
+
+
+class TextFromHtml(HTMLParser):
+    """Paragraphs of an HTML or XHTML page; headings as Markdown headings, scripts and styles left out.
+
+    Each paragraph keeps the numbers of the elements around it (`path`), the ids a link can reach it by (`ids`) and
+    how much of its text is not a link (`own`): what is a note and what is the page's menu shows only from these.
+    """
+
+    BLOCKS = {"p", "div", "li", "blockquote", "h1", "h2", "h3", "h4", "h5", "h6", "tr", "section", "aside", "article",
+              "dt", "dd", "hr", "figcaption", "caption", "center", "address", "pre"}
+    CONTAINERS = BLOCKS - {"hr"} | {"body", "main", "table", "tbody", "td", "ul", "ol", "dl", "header", "figure", "form"}
+    # Parts of a page that may hold a whole text; `article` chooses among them.
+    PARTS = {"body", "main", "article", "section", "div", "center", "table", "tbody", "tr", "td", "form"}
+    SKIPPED = {"script", "style", "nav"}
+    NOTE_TYPES = {"footnote", "endnote", "rearnote", "note", "doc-footnote", "doc-endnote"}
+
+    def __init__(self, web=False):
+        super().__init__(convert_charrefs=True)
+        self.records, self.current, self.skip, self.heading = [], [], 0, 0
+        self.skipped = self.SKIPPED | {"footer", "button", "select", "noscript", "textarea"} if web else self.SKIPPED
+        self.title = self.author = None
+        self.in_title = False
+        self.lang = None
+        # Project Gutenberg's licence wraps the book in its own element; it is the archive's text, not the book's.
+        self.boilerplate = None
+        self.links = 0  # how deep the elements were open where a link began; an unclosed link ends with them
+        self.head, self.quoted, self.raised, self.pre = False, 0, 0, 0
+        self.open, self.count, self.inline, self.own = [], 0, [], 0
+        self.starts, self.inside = set(), set()  # ids before a paragraph's first word, and after it
+        self.references, self.link = [], None
+
+    @property
+    def paragraphs(self):
+        return [record["text"] for record in self.records]
+
+    @property
+    def own_text(self):
+        """Characters of text outside links: a page with images and only «back» or «next» is not a chapter."""
+        return sum(record["own"] for record in self.records)
+
+    def add(self, text, own):
+        self.records.append({"text": text, "own": own, "path": [number for _, number, _, _ in self.open],
+                             "tags": [tag for tag, *_ in self.open],
+                             "ids": self.starts | {id for _, _, id, _ in self.open if id},
+                             "inside": self.inside, "note": any(note for *_, note in self.open)})
+
+    def flush(self):
+        styles = list(dict.fromkeys(INLINE[tag] for tag in self.inline))
+        self.current += [off for _, off in reversed(styles)]
+        text = "".join(self.current)
+        self.current = [on for on, _ in styles]
+        if self.heading:
+            text = re.sub(f"[{EM}-{BREAK}]", " ", text)
+        paragraphs = []
+        for paragraph in re.split(rf"{BREAK}\s*{BREAK}\s*", text):
+            lines = [" ".join(line.split()) for line in paragraph.split(BREAK)]
+            lines = [line for line in lines if re.sub(f"[{EM}-{STRONG_END}]", "", line)]
+            paragraphs += [BREAK.join(lines)] if all(len(line) <= VERSE_LINE for line in lines) else lines
+        paragraphs = [paragraph for paragraph in paragraphs if paragraph]
+        for paragraph in paragraphs:
+            self.add("#" * self.heading + " " + paragraph if self.heading else paragraph,
+                     self.own // len(paragraphs))
+            self.starts, self.inside = set(), set()
+        if paragraphs:
+            self.own = 0
+
+    @staticmethod
+    def preformatted(text):
+        """Text typed line by line: an empty line or an indent starts a paragraph, short lines are verse."""
+        if re.fullmatch(r"\n\s*", text):
+            return BREAK * 2
+        lines = text.split("\n")
+        return (BREAK if max(map(len, lines)) <= 55 else " ").join(lines)
+
+    def close_to(self, tag):
+        if any(name == tag for name, *_ in self.open):
+            while self.open.pop()[0] != tag:
+                pass
+        if self.links > len(self.open) + 1:
+            self.links, self.link = 0, None
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "html":
+            self.lang = attrs.get("lang") or attrs.get("xml:lang")
+        if self.boilerplate:
+            self.boilerplate[1] += tag == self.boilerplate[0]
+            return
+        if "pg-boilerplate" in (attrs.get("class") or "").split():
+            self.flush()
+            self.boilerplate = [tag, 1]
+            return
+        if tag == "head":
+            self.head = True
+        elif tag == "body" or tag in self.BLOCKS:  # HTML may leave <head> open
+            self.head = False
+        self.quoted += tag == "blockquote"
+        self.raised += tag == "sup"
+        self.pre += tag == "pre"
+        if tag in self.skipped and not (tag == "footer" and self.quoted):
+            self.skip += 1
+        if tag in ("img", "image") and not self.skip:
+            source = attrs.get("src") or attrs.get("xlink:href") or attrs.get("href") or ""
+            if (not source or source.startswith("data:")) and attrs.get("data-src"):
+                source = attrs["data-src"]
+            if source:
+                self.flush()
+                alt = re.sub(r"[\[\]]", "", " ".join((attrs.get("alt") or "").split()))
+                self.add(f"![{alt}]({quote(source.strip(), safe='/:?&=%#+,;@!$~')})", 0)
+        if tag == "meta" and (attrs.get("name") or "").lower() == "author":
+            self.author = attrs.get("content")
+        if tag == "title":
+            self.in_title = True
+        if tag == "br":
+            self.current.append(BREAK)
+        if tag in self.BLOCKS or tag in self.CONTAINERS:
+            self.flush()
+            self.starts, self.inside = set(), set()
+        if tag in self.BLOCKS:
+            self.heading = int(tag[1]) if re.fullmatch(r"h[1-6]", tag) else self.heading
+        if tag in ("p", "li"):  # HTML may leave these open
+            if self.open and self.open[-1][0] in (tag, "p"):
+                self.close_to(self.open[-1][0])
+        if tag in self.CONTAINERS:
+            self.count += 1
+            kinds = set(f"{attrs.get('epub:type') or ''} {attrs.get('role') or ''}".split())
+            self.open.append((tag, self.count, attrs.get("id"), bool(kinds & self.NOTE_TYPES)))
+        else:
+            blank = not "".join(self.current).strip(f" \n\t\r\xa0{EM}{STRONG}")
+            (self.starts if blank else self.inside).update(
+                {attrs.get("id"), attrs.get("name") if tag == "a" else None} - {None})
+        if tag in INLINE and not self.skip:
+            if INLINE[tag] not in [INLINE[name] for name in self.inline]:
+                self.current.append(INLINE[tag][0])
+            self.inline.append(tag)
+        if tag == "a" and self.links:
+            self.handle_endtag("a")
+        if tag == "a" and attrs.get("href"):
+            self.links = len(self.open) + 1
+            self.link = [len(self.current), attrs["href"],
+                         "noteref" in f"{attrs.get('epub:type')} {attrs.get('role')}", False]
+
+    def handle_endtag(self, tag):
+        if self.boilerplate:
+            if tag == self.boilerplate[0]:
+                self.boilerplate[1] -= 1
+                if not self.boilerplate[1]:
+                    self.boilerplate = None
+            return
+        if tag in self.skipped and not (tag == "footer" and self.quoted):
+            self.skip = max(0, self.skip - 1)
+        self.head = self.head and tag != "head"
+        self.quoted = max(0, self.quoted - (tag == "blockquote"))
+        self.raised = max(0, self.raised - (tag == "sup"))
+        self.pre = max(0, self.pre - (tag == "pre"))
+        if tag == "a" and self.links:
+            self.links = 0
+            start, href, is_note, raised = self.link or (len(self.current), "", False, False)
+            text = "".join(self.current[start:])
+            shown = re.sub(f"[{EM}-{LINK_END}]", "", text).strip()
+            if "#" in href and shown and (is_note or NOTE_LINK.fullmatch(shown)):
+                # An unmatched italic or bold sign inside the link belongs to the text around it.
+                signs = re.sub(f"{EM}{EM_END}|{STRONG}{STRONG_END}", "", re.sub(f"[^{EM}-{STRONG_END}]", "", text))
+                before = "".join(self.current[:start]).rstrip(f"{EM}{STRONG}")[-1:]
+                # A note is raised, bracketed, a sign, or stands right after a word; «chapter 7» is a mention.
+                is_note = is_note or self.raised or raised or not re.fullmatch(r"[\w.]+", shown) or \
+                    before and not before.isspace()
+                self.current[start:] = [LINK, str(len(self.references)), LINK_END, signs]
+                self.references.append((href, shown, bool(is_note)))
+            self.link = None
+        if tag == "title":
+            self.in_title = False
+        if tag in ("td", "th"):
+            self.current.append(" ")
+        if tag in INLINE and tag in self.inline:
+            self.inline.reverse()
+            self.inline.remove(tag)
+            self.inline.reverse()
+            if INLINE[tag] not in [INLINE[name] for name in self.inline]:
+                self.current.append(INLINE[tag][1])
+        if tag in self.BLOCKS or tag in self.CONTAINERS:
+            self.flush()
+            self.starts, self.inside = set(), set()
+            self.close_to(tag)
+        if tag in self.BLOCKS:
+            self.heading = 0
+
+    def handle_data(self, data):
+        if self.in_title:
+            self.title = (self.title or "") + data.strip()
+        elif not self.skip and not self.head and not self.boilerplate:
+            if self.raised and self.link:
+                self.link[3] = True
+            elif self.raised and re.fullmatch(r"[\d+−-]+", data.strip()):
+                data = data.translate(SUPERSCRIPT)
+            if self.pre:
+                data = "".join(self.preformatted(part) for part in re.split(r"(\n\s*\n|\n(?=[ \t]{3,}\S))", data))
+            self.current.append(data)
+            if not self.links:
+                self.own += len(data.strip())
+
+
+def parse_html(text, web=False):
+    parser = TextFromHtml(web)
+    parser.feed(text)
+    parser.close()
+    parser.flush()
+    return parser
+
+
+LINK_SIGN = re.compile(f"{LINK}(\\d+){LINK_END}")
+NOTE_REFERENCE = re.compile(rf"\[{LINK_SIGN.pattern}\]|\({LINK_SIGN.pattern}\)|{LINK_SIGN.pattern}")
+
+
+def attach_notes(pages):
+    """Turn links to notes into Markdown notes. `pages` are (name, parser) of the whole book, in reading order.
+
+    A note is the paragraph a small link inside a text leads to, when it starts with the same sign, says it is a
+    note, or links back. It leaves its place and goes with the paragraph that refers to it, so a chapter cut in
+    parts never parts them.
+    """
+    places, inside = {}, {}
+    for page, (name, parser) in enumerate(pages):
+        for index, record in enumerate(parser.records):
+            for id in record["ids"]:
+                places.setdefault((name, id), []).append((page, index))
+            for id in record["inside"]:
+                inside[name, id] = [(page, index)]
+
+    def target(name, href):
+        file, _, id = href.partition("#")
+        file = posixpath.normpath(posixpath.join(posixpath.dirname(name), unquote(file))) if file and name else name
+        return places.get((file, unquote(id))) or inside.get((file, unquote(id)), [])
+
+    def raw(parser, text):
+        return LINK_SIGN.sub(lambda m: parser.references[int(m[1])][1], text)
+
+    number, moved = 0, set()
+    for page, (name, parser) in enumerate(pages):
+        for index, record in enumerate(parser.records):
+            notes = []
+
+            def refer(match):
+                nonlocal number
+                href, sign, is_note = parser.references[int(match[1] or match[2] or match[3])]
+                found = target(name, href)
+                # Notes follow the text they belong to: a link up the book is a way back, never a note.
+                if not found or found[0] <= (page, index) or len(found) > 20 or found == inside.get(
+                        (pages[found[0][0]][0], unquote(href.partition("#")[2]))) or \
+                        not record["text"][:match.start()].strip(f"{EM}{STRONG}#[( ") and sign not in "*†‡§":
+                    return match[0]
+                note_page = pages[found[0][0]][1]
+                note = [note_page.records[at] for _, at in found]
+                bare = re.escape(sign.strip("[](){}. "))
+                bare = f"(?:{bare}|{bare.translate(SUPERSCRIPT)})"
+                start = re.compile(rf"^([{EM}{STRONG}]*)[\[({{]?\s*{bare}(?!\w)\s*([{EM_END}{STRONG_END}]*)[\])}}]?[.:)]?\s*")
+                first = raw(note_page, note[0]["text"])
+                back = {place for item in note for link in LINK_SIGN.findall(item["text"])
+                        for place in target(pages[found[0][0]][0], note_page.references[int(link)][0])}
+                if first.startswith("#") or not note[0]["note"] and not (
+                        is_note and (start.match(first) or (page, index) in back)):
+                    return match[0]
+                texts = [LINK_SIGN.sub(lambda m: "" if (page, index) in target(
+                    pages[found[0][0]][0], note_page.references[int(m[1])][0])
+                    else note_page.references[int(m[1])][1], item["text"]).strip() for item in note]
+                texts[0] = start.sub(r"\1\2", texts[0])
+                number += 1
+                notes.append(f"[^n{number}]: " + "\n\n    ".join(text for text in texts if text))
+                moved.update(found)
+                return f"[^n{number}]"
+
+            # A note stays as it is: a link in it to another note must not take that one away.
+            text = record["text"] if (page, index) in moved else NOTE_REFERENCE.sub(refer, record["text"])
+            record["done"] = text, notes
+    for page, (name, parser) in enumerate(pages):
+        kept = []
+        for index, record in enumerate(parser.records):
+            if (page, index) in moved:
+                kept.append(None)
+                continue
+            text, notes = record["done"]
+            kept.append(record | {"text": "\n\n".join([raw(parser, text), *notes])})
+        # A heading over notes alone («Заўвагі») goes with them.
+        for index, record in enumerate(kept):
+            if record and record["text"].startswith("#") and index + 1 < len(kept) and kept[index + 1] is None:
+                after = next((item for item in kept[index + 1:] if item), None)
+                if after is None or after["text"].startswith("#"):
+                    kept[index] = None
+        parser.records = [record for record in kept if record]
+
+
+PAGE_TEXT_SHARE = 0.75
+PAGE_REST_CHARS = 1200
+
+
+def article(records):
+    """The text a web page is about: the innermost part of the page with nearly all of its text that is no link.
+    Only a part of a page is looked into, never a paragraph, and at most PAGE_REST_CHARS stay outside: a menu left
+    in is seen, a lost chapter is not."""
+    chosen, depth = records, 0
+    whole = sum(record["own"] for record in records)
+    while True:
+        inside = {}
+        for record in chosen:
+            if len(record["path"]) > depth and record["tags"][depth] in TextFromHtml.PARTS:
+                inside[record["path"][depth]] = inside.get(record["path"][depth], 0) + record["own"]
+        best = max(inside, key=inside.get, default=None)
+        if best is None or inside[best] < sum(record["own"] for record in chosen) * PAGE_TEXT_SHARE or \
+                whole - inside[best] > PAGE_REST_CHARS:
+            break
+        chosen = [record for record in chosen if len(record["path"]) > depth and record["path"][depth] == best]
+        depth += 1
+    if not chosen or chosen is records:
+        return records
+    # The title often stands just outside the text.
+    at = next(index for index, record in enumerate(records) if record is chosen[0])
+    before = [record for record in records[:at] if record["text"].startswith("#")]
+    titles = [record for record in before if record["text"].startswith("# ")]
+    if titles and not any(record["text"].startswith("# ") for record in chosen):
+        return [titles[-1], *chosen]
+    if before and not any(record["text"].startswith("#") for record in chosen):
+        return [before[-1], *chosen]
+    return chosen
+
+
+# What a text that names no encoding and is not UTF-8 is in, by the language given with --lang.
+OLD_ENCODINGS = dict.fromkeys(("pl", "cs", "sk", "hu", "sl", "hr", "ro"), "cp1250") | {"he": "cp1255", "yi": "cp1255"} \
+    | dict.fromkeys(("lt", "lv", "et"), "cp1257") | dict.fromkeys(
+        ("en", "de", "fr", "es", "it", "pt", "nl", "sv", "da", "no", "fi"), "cp1252") | {"el": "cp1253", "tr": "cp1254"}
+
+
+def decode_text(data, lang=None):
+    """Text in UTF-8, or in the encoding old pages and files are in, with `\\n` line ends and no control signs."""
+    named = re.search(rb"""(?:charset|encoding)\s*=\s*["']?([\w-]+)""", data[:4096], re.I)
+    named = named[1].decode() if named else ""
+    text = data.decode("utf-8-sig", "replace")
+    broken = text.count("\ufffd")
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        text = data.decode("utf-16", "replace")
+    elif broken:
+        try:
+            other = data.decode(named, "replace") if named else ""
+        except LookupError:
+            named, other = "", ""
+        if named.lower().replace("-", "") not in ("", "utf8"):
+            text = other
+        elif broken > len(text) / 100 or not named and lang in OLD_ENCODINGS:
+            # A few broken bytes are no other encoding.
+            text = data.decode(OLD_ENCODINGS.get(lang, "cp1251"), "replace")
+    return CONTROL.sub("", re.sub(r"\r\n?|\x85", "\n", text).replace("\f", "\n\n"))
+
+
+IMAGE_TYPES = ((b"\x89PNG", ".png"), (b"\xff\xd8", ".jpg"), (b"GIF8", ".gif"), (b"%PDF", ".pdf"), (b"RIFF", ".webp"))
+
+
+def image_type(data):
+    return next((suffix for magic, suffix in IMAGE_TYPES if data.startswith(magic)), "")
+
+
+def keep_images(paragraphs, fetch, folder, drop=True):
+    """Copy each image the text shows into assets/ and point the text there; the translator writes its alt.
+    An image that is not there is dropped, not left as a broken link (`drop`; Markdown may link the web itself)."""
+    assets = folder / "assets"
+    names = {hashlib.sha256(path.read_bytes()).hexdigest(): path.name
+             for path in (assets.iterdir() if assets.is_dir() else ())}
+
+    def place(image):
+        source = image["path"]
+        if source.startswith("data:"):
+            try:
+                data = base64.b64decode(unquote(source.partition(",")[2]))
+            except binascii.Error:
+                data = b""
+            source, data = "image", data if len(data) > 300 else b""  # a dot that holds the place of a picture
+        else:
+            data = fetch(source)
+        if not data:
+            return "" if drop else image[0]
+        digest = hashlib.sha256(data).hexdigest()
+        if digest not in names:
+            path = Path(re.sub(r"[^\w.-]+", "-", unquote(re.split(r"[?#]", source)[0].rsplit("/", 1)[-1])))
+            suffix = path.suffix or image_type(data)
+            stem = path.stem[:60] or "image"
+            name, number = f"{stem}{suffix}", 1
+            while name.lower() in {taken.lower() for taken in names.values()}:
+                number += 1
+                name = f"{stem}-{number}{suffix}"
+            names[digest] = name
+            assets.mkdir(exist_ok=True)
+            (assets / name).write_bytes(data)
+        return f"![{image['alt']}](assets/{names[digest]})"
+
+    # In a page an image is a paragraph of its own; Markdown may have it inside one.
+    placed = [IMAGE.sub(place, text) if not drop or IMAGE.fullmatch(text) else text for text in paragraphs]
+    return [text for text in placed if text]
+
+
+def left_out(texts):
+    """Words of the file that did not go into the book are shown: only the reader can tell a menu from a preface."""
+    if texts:
+        print("Па-за тэкстам кнігі засталося:")
+        for text in texts:
+            print("  " + textwrap.shorten(as_text(text), 90, placeholder="…"))
+
+
+def chapter_line(line):
+    """«Глава 3. Дом.» is a heading, «Частка людзей пайшла дадому.» is a sentence."""
+    words = line.split()
+    return CHAPTER_LINE.match(line) and (line.startswith("#") or not line.endswith((".", ",", ";", ":")) or
+                                         len(words) < 4 or re.match(r"[\dIVXLC]+\b", words[1]))
+
+
+def sections_from_paragraphs(paragraphs):
+    """Split at chapter headings; text before the first heading is front matter, kept only when it says much."""
+    sections = []
+    for paragraph, page in paragraphs:
+        first_line = paragraph.splitlines()[0].strip()
+        if chapter_line(first_line) or paragraph.startswith("# "):
+            sections.append({"title": as_text(first_line), "paragraphs": []})
+            if "\n" not in paragraph and not paragraph.startswith("#"):
+                # A chapter line of plain text is the chapter's heading in the translation too.
+                paragraph = "# " + paragraph
+        elif not sections:
+            sections.append({"title": None, "paragraphs": []})
+        sections[-1]["paragraphs"].append((paragraph, page))
+    if len(sections) > 1 and sections[0]["title"] is None and \
+            sum(len(text) for text, _ in sections[0]["paragraphs"]) < 300:
+        left_out([text for text, _ in sections.pop(0)["paragraphs"]])
+    return sections
+
+
+def plain_paragraphs(text):
+    return [(paragraph.strip(), None) for paragraph in re.split(r"\n\s*\n", text) if paragraph.strip()]
+
+
+def local_file(base):
+    def fetch(source):
+        if re.match(r"[a-z]+:", source):
+            return None
+        target = (base / unquote(source.split("#")[0])).resolve()
+        return target.read_bytes() if target.is_file() else None
+    return fetch
+
+
+def with_their_notes(texts):
+    """Markdown notes often stand at the end of the file; each goes with the paragraph that refers to it."""
+    notes, kept = {}, []
+    for text in texts:
+        if not NOTE_DEF.match(text):
+            kept.append(text)
+            continue
+        starts = [match.start() for match in NOTE_DEF.finditer(text)]
+        for start, end in zip(starts, [*starts[1:], None]):
+            notes[NOTE_DEF.match(text[start:])[1]] = text[start:end].strip()
+    return ["\n\n".join([text, *(notes.pop(label) for label in dict.fromkeys(NOTE.findall(text)) if label in notes)])
+            for text in kept] + list(notes.values())
+
+
+def read_markdown(path, folder, lang=None):
+    text, meta = decode_text(path.read_bytes(), lang), {}
+    if head := re.match(r"---\n(.*?)\n(?:---|\.\.\.)\n", text, re.S):
+        text = text[head.end():]
+        for field, key in (("title", "original_title"), ("author", "author"), ("lang", "original_lang")):
+            if found := re.search(rf"^{field}:[ \t]*[\"']?(.+?)[\"']?[ \t]*$", head[1], re.M):
+                meta[key] = found[1]
+    texts = []
+    for paragraph in re.split(r"\n(?:[ \t]*\n)+", text):
+        if texts and re.match(r" {4}|\t", paragraph) and NOTE_DEF.match(texts[-1]):
+            texts[-1] += "\n\n" + paragraph.rstrip()  # a note of several paragraphs
+        elif paragraph.strip():
+            texts.append(paragraph.strip())
+    texts = with_their_notes(keep_images(texts, local_file(path.parent), folder, drop=False))
+    paragraphs = [(text, None) for text in texts]
+    titles = [p for p, _ in paragraphs if p.startswith("# ")]
+    if len(titles) == 1 and any(p.startswith("## ") for p, _ in paragraphs):
+        # One `#` is the book's title; its `##` are the chapters.
+        title, _, rest = titles[0][2:].partition("\n")
+        paragraphs = [("# " + p[3:] if p.startswith("## ") else p, page) for p, page in
+                      ((rest.strip() if p == titles[0] else p, page) for p, page in paragraphs) if p]
+        meta["original_title"] = title.strip()
+    return sections_from_paragraphs(paragraphs), meta
+
+
+def read_text(path, folder, lang=None):
+    return sections_from_paragraphs(plain_paragraphs(decode_text(path.read_bytes(), lang))), {}
+
+
+def linked_file(base):
+    """Images of a page from the web, by the page's address; one that does not come is left out."""
+    def fetch(source):
+        try:
+            return open_url(urljoin(base, source))[0]
+        except (OSError, ValueError):
+            return None
+    return fetch
+
+
+def read_html(path, folder, lang=None, address=None):
+    parser = parse_html(decode_text(path.read_bytes(), lang), web=True)
+    attach_notes([("", parser)])
+    chosen = article(parser.records)
+    kept = {id(record) for record in chosen}
+    rest = [record for record in parser.records if id(record) not in kept]
+    left_out([record["text"] for record in rest if record["own"] >= 20])
+    if pictures := sum(bool(IMAGE.fullmatch(record["text"])) for record in rest):
+        print(f"Выяў па-за тэкстам: {pictures}.")
+    fetch = linked_file(address) if address else local_file(path.parent)
+    paragraphs = keep_images([record["text"] for record in chosen], fetch, folder)
+    sections = tidy_levels(sections_from_paragraphs([(p, None) for p in top_heading_is_chapter(paragraphs)]))
+    # A page with one text is that text; its <title> names the site too.
+    title = sections[0]["title"] if len(sections) == 1 and sections[0]["title"] else parser.title
+    return sections, {"original_title": title, "author": parser.author, "original_lang": parser.lang or ""}
+
+
+def top_heading_is_chapter(paragraphs):
+    """The highest heading level on a page is the chapter, `#`; lower ones stay as the chapter's own headings."""
+    top = min((len(p) - len(p.lstrip("#")) for p in paragraphs if p.startswith("#")), default=0)
+    return ["# " + p.lstrip("#").strip() if top and p.startswith("#" * top + " ") else p for p in paragraphs]
+
+
+def tidy_levels(sections):
+    """Sub-headings go one level at a time below the chapter, whatever levels the file used."""
+    levels = sorted({len(m[0]) for section in sections for p, _ in section["paragraphs"]
+                     if (m := re.match(r"#{2,6}(?= )", p))})
+    for section in sections:
+        section["paragraphs"] = [
+            (("#" * (levels.index(len(m[0])) + 2) + p[m.end():] if (m := re.match(r"#{2,6}(?= )", p)) else p), page)
+            for p, page in section["paragraphs"]]
+    return sections
+
+
+def tag_attributes(tag):
+    return {name: unescape(one or two) for name, one, two in
+            re.findall(r"""([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')""", tag)}
+
+
+def read_epub(path, folder, lang=None):
+    with zipfile.ZipFile(path) as epub:
+        container = decode_text(epub.read("META-INF/container.xml"))
+        opf_path = next((attributes["full-path"] for tag in re.findall(r"<[^>]*rootfile\s[^>]*>", container)
+                         if "full-path" in (attributes := tag_attributes(tag))), None)
+        if not opf_path:
+            raise ValueError("EPUB пашкоджаны: у ім не названы файл са зместам кнігі.")
+        opf = decode_text(epub.read(opf_path))
+        base = opf_path.rsplit("/", 1)[0] + "/" if "/" in opf_path else ""
+        items = {item.get("id"): item for item in map(tag_attributes, re.findall(r"<(?:\w+:)?item\s[^>]*>", opf))}
+        meta = {}
+        for field, key in (("title", "original_title"), ("creator", "author"), ("language", "original_lang")):
+            if found := re.search(rf"<dc:{field}[^>]*>([^<]+)</dc:{field}>", opf):
+                meta[key] = unescape(found[1]).strip()
+        pages = []
+        for reference in re.findall(r"<(?:\w+:)?itemref\s[^>]*>", opf):
+            item = items.get(tag_attributes(reference).get("idref"), {})
+            if "nav" in item.get("properties", "") or not item.get("href"):
+                continue
+            page = posixpath.normpath(posixpath.join(base, unquote(item["href"])))
+            if page not in epub.namelist():
+                print(f"У EPUB няма файла, які ёсць у яго змесце: {page}.")
+                continue
+            pages.append((page, parse_html(decode_text(epub.read(page), lang))))
+        attach_notes(pages)
+        sections = []
+        for page, parser in pages:
+            paragraphs = parser.paragraphs
+            cover = not sections and paragraphs and all(IMAGE.fullmatch(p) for p in paragraphs)
+            plate = not cover and paragraphs and all(IMAGE.fullmatch(p) for p in paragraphs)
+            if not paragraphs or not parser.own_text and not cover and not plate and \
+                    not any(p.startswith("#") for p in paragraphs):
+                # A chapter has text of its own; a page with only an image and «back» enlarges a picture the
+                # text already shows.
+                continue
+
+            def fetch(source, page=page):
+                name = posixpath.normpath(posixpath.join(posixpath.dirname(page), unquote(source.split("#")[0])))
+                return epub.read(name) if name in epub.namelist() else None
+
+            paragraphs = top_heading_is_chapter(keep_images(paragraphs, fetch, folder))
+            if cover:
+                # A cover page before the text is the original's cover, not a chapter; its image stays in assets.
+                continue
+            if plate:
+                shown = {p for section in sections for p, _ in section["paragraphs"]}
+                sections[-1]["paragraphs"] += [(p, None) for p in paragraphs if p not in shown]
+                continue
+            heading = next((p for p in paragraphs if p.startswith("#")), None)
+            sections.append({"title": as_text(heading) if heading else None,
+                             "paragraphs": [(p, None) for p in paragraphs]})
+    return tidy_levels(sections), meta
+
+
+def read_docx(path, folder, lang=None):
+    with zipfile.ZipFile(path) as docx:
+        document = docx.read("word/document.xml").decode("utf-8")
+        core = docx.read("docProps/core.xml").decode("utf-8") if "docProps/core.xml" in docx.namelist() else ""
+    paragraphs = []
+    for body in re.findall(r"<w:p[ >].*?</w:p>", document, flags=re.S):
+        text = unescape("".join(re.findall(r"<w:t[^>]*>([^<]*)</w:t>", body))).strip()
+        if not text:
+            continue
+        style = re.search(r'<w:pStyle w:val="([^"]+)"', body)
+        level = re.fullmatch(r"(?:Heading|heading)\s*([1-6])|Title", style[1]) if style else None
+        paragraphs.append(("#" * int(level[1] or 1) + " " + text if level and level[1] in ("1", None) else text, None))
+    meta = {}
+    for field, key in (("title", "original_title"), ("creator", "author")):
+        if found := re.search(rf"<dc:{field}>([^<]+)</dc:{field}>", core):
+            meta[key] = unescape(found[1]).strip()
+    return sections_from_paragraphs(paragraphs), meta
+
+
+def page_picture(original, number, kind="jpeg", pixels=PAGE_PIXELS):
+    """A page of a PDF or DjVu as a picture, `jpeg` or `png`, `pixels` on its long side."""
+    with tempfile.TemporaryDirectory(prefix="belbook-page-") as tmp:
+        if is_djvu(original):
+            page = Path(tmp) / "page.pdf"
+            run_djvu(["ddjvu", "-format=pdf", f"-page={number}", str(original), str(page)])
+            original, number = page, 1
+        return subprocess.check_output(["pdftoppm", "-f", str(number), "-l", str(number), "-scale-to",
+                                        str(pixels), "-singlefile", f"-{kind}", str(original)])
+
+
+def page_images(original, names, folder):
+    """Page images for the model to read, source/pages/pdf-NNNN.jpg (.png in a state made before 1.4)."""
+    def draw(name):
+        path = folder / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(page_picture(original, int(re.search(r"(\d+)\.", path.name)[1]),
+                                      "png" if path.suffix == ".png" else "jpeg"))
+
+    with ThreadPoolExecutor(os.cpu_count()) as pool:
+        list(pool.map(draw, names))
+
+
+def restore_pages(root, original):
+    """The state carries no page images: the pages still to read come back from the original attached again."""
+    names = [name for source in sorted((root / "source").glob("*.md"))
+             for name in READ_PAGE.findall(source.read_text(encoding="utf-8"))
+             if re.fullmatch(r"source/pages/pdf-\d+\.(?:png|jpg)", name) and not (root / name).exists()]
+    page_images(original, names, root)
+    print(f"Выяў старонак адноўлена: {len(names)}.")
+    return len(names)
+
+
+def read_pdf(path, folder, chapters, from_images=False):
+    """Text from the text layer by page; a page with none becomes an image the model reads. A layer that is
+    there but unreadable is passed over with `from_images`."""
+    pages = page_texts(path)
+    if from_images:
+        pages = [""] * len(pages)
+    paragraphs, images = [], []
+    for number, text in enumerate(pages, 1):
+        if text.strip():
+            # pdftotext marks right-to-left runs with invisible direction controls; the text needs none.
+            text = BIDI.sub("", text)
+            paragraphs += [(re.sub(r"[ \t]+", " ", p).strip(), number) for p in re.split(r"\n\s*\n", text) if p.strip()]
+            continue
+        images.append(f"source/pages/pdf-{number:04}.jpg")
+        paragraphs.append((PAGE_IMAGE.format(images[-1]), number))
+    ranges = []
+    for item in (chapters.split(",") if chapters else []):
+        if not (found := re.fullmatch(r"\s*(\d+)\s*(?:[-–—]\s*(\d+)\s*)?", item)):
+            raise ValueError(f"Незразумелыя старонкі ў --chapters: {item.strip()}. Прыклад: 1-12,13-30.")
+        ranges.append((int(found[1]), int(found[2] or found[1])))
+    if not ranges:
+        # No chapters given: parts of about fifteen pages, until the model has read the book and gives them.
+        ranges = [(start, min(start + 14, len(pages))) for start in range(1, len(pages) + 1, 15)]
+    sections = []
+    for first, last in ranges:
+        chosen = [(p, page) for p, page in paragraphs if first <= page <= last]
+        title = next((p.splitlines()[0][:80] for p, _ in chosen if not READ_PAGE.match(p)), None)
+        sections.append({"title": title, "paragraphs": chosen, "pdf_pages": [first, last]})
+    return sections, {"page_images": images}
+
+
+def open_url(url):
+    """The bytes, their type and the name a link gives; an address may be written in any letters."""
+    parts = urlsplit(url)
+    host = parts.netloc if parts.netloc.isascii() else parts.netloc.encode("idna").decode("ascii")
+    address = urlunsplit((parts.scheme, host, quote(parts.path, safe="/%:@!$&'()*+,;=~"),
+                          quote(parts.query, safe="/%:@!$&'()*+,;=~?"), ""))
+    if parts.scheme not in ("http", "https"):
+        raise ValueError(f"Незразумелая спасылка: {url}")
+    try:
+        with urlopen(Request(address, headers={"User-Agent": USER_AGENT}), timeout=60) as response:
+            data, kind, charset = response.read(), response.headers.get_content_type(), \
+                response.headers.get_content_charset()
+    except HTTPException as exc:
+        raise URLError(str(exc)) from exc
+    if charset and kind.startswith("text/") and charset.replace("-", "") != "utf8":
+        try:  # the server knows the encoding, and the saved file must say it too
+            data = data.decode(charset, "replace").encode("utf-8-sig")
+        except LookupError:
+            pass
+    return data, kind
+
+
+def file_name(name):
+    """A name every system takes, Windows included."""
+    path = Path(re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "-", name).strip(". ") or "index")
+    return path.stem[:80].rstrip(". ") + (path.suffix if len(path.suffix) < 12 else "")
+
+
+def download(url, folder):
+    data, kind = open_url(url)
+    name = file_name(unquote(urlsplit(url).path.rstrip("/").rsplit("/", 1)[-1]))
+    suffix = {"text/html": ".html", "application/xhtml+xml": ".html", "application/pdf": ".pdf",
+              "application/epub+zip": ".epub", "text/plain": ".txt", "application/zip": ".zip",
+              "image/vnd.djvu": ".djvu"}.get(kind, "")
+    # The server's word on the type wins, unless it is a vague one.
+    has = Path(name).suffix.lower()
+    if suffix and not (has in READERS | ARCHIVES if suffix in (".txt", ".zip") else
+                       has == suffix or suffix == ".html" and has in (".htm", ".xhtml")):
+        name += suffix
+    path = folder / name
+    path.write_bytes(data)
+    return path
+
+
+# Files that keep their pictures beside them.
+PICTURED = {".html", ".htm", ".xhtml", ".md", ".markdown"}
+PICTURES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"}
+
+
+def from_archive(path, folder):
+    """The one book inside a ZIP: libraries keep a scan that way."""
+    with zipfile.ZipFile(path) as archive:
+        names = [name for name in archive.namelist() if Path(name).suffix.lower() in READERS
+                 and not name.startswith("__MACOSX/") and not Path(name).name.startswith(".")]
+        if not names:
+            raise ValueError("У архіве ZIP няма кнігі: падыходзяць " + READABLE + ".")
+        if len(names) > 1:
+            raise ValueError(f"У архіве ZIP некалькі файлаў, распакуй яго і дай адзін: {', '.join(names)}.")
+        def unpack_one(name):
+            parts = [file_name(part) for part in name.replace("\\", "/").split("/") if part not in ("", ".", "..")]
+            path = folder.joinpath("unpacked", *parts)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(archive.read(name))
+            return path
+
+        try:
+            if Path(names[0]).suffix.lower() in PICTURED:
+                for name in archive.namelist():
+                    if Path(name).suffix.lower() in PICTURES:
+                        unpack_one(name)
+            return unpack_one(names[0])
+        except RuntimeError as exc:
+            raise ValueError("Архіў ZIP пад паролем: распакуй яго і дай сам файл.") from exc
+
+
+def blocks(paragraphs):
+    """Paragraphs grouped into blocks of about BLOCK_CHARS; a heading always starts one."""
+    result = []
+    for paragraph, page in paragraphs:
+        heading = paragraph.startswith("#") or READ_PAGE.match(paragraph)
+        if not result or heading or sum(len(p) for p, _ in result[-1]) + len(paragraph) > BLOCK_CHARS:
+            result.append([])
+        result[-1].append((paragraph, page))
+    return result
+
+
+def split_parts(paragraphs):
+    """A chapter longer than PART_CHARS in parts: at its own sub-headings where they fall, else by size."""
+    parts, size = [[]], 0
+    total = sum(len(p) for p, _ in paragraphs)
+    target = total / -(-total // PART_CHARS)
+    for paragraph, page in paragraphs:
+        at_heading = paragraph.startswith("#") and size > target / 2
+        if parts[-1] and (size + len(paragraph) > PART_CHARS or at_heading or size >= target):
+            parts.append([])
+            size = 0
+        parts[-1].append((paragraph, page))
+        size += len(paragraph)
+    return parts
+
+
+def slugify(value):
+    value = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode()
+    return re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-") or "book"
+
+
+def source_text(paragraphs):
+    out = []
+    for number, block in enumerate(blocks(paragraphs), 1):
+        pages = sorted({page for _, page in block if page})
+        where = f": {pages[0]}" + (f"-{pages[-1]}" if pages[-1] != pages[0] else "") if pages else ""
+        # The notes of a block stand at its end.
+        texts, notes = [], []
+        for paragraph, _ in block:
+            note = NOTE_DEF.search(paragraph)
+            texts.append(paragraph[:note.start()].rstrip() if note else paragraph)
+            notes.append(paragraph[note.start():] if note else "")
+        out.append(f"<!-- p{number:02}{where} -->\n\n" + "\n\n".join(filter(None, texts + notes)))
+    return "\n\n".join(out) + "\n"
+
+
+# What Markdown would take for a list, a heading, a quote or a table at the start of a line of plain text.
+MARKDOWN_START = re.compile(r"^[ \t]*(?:([-+>#:|=%])|(\(?(?:\d+|[A-Za-z]|[ivxlcdmIVXLCDM]+))([.)])(?=\s))", re.M)
+MARKDOWN_INLINE = re.compile(r"\[\^n\d+\]|[\\`*_\[\]<$^~@]|&(?=#?\w+;)")
+
+
+def as_markdown(paragraph):
+    """A paragraph of a text that was not Markdown, so that Pandoc prints the signs it has."""
+    if READ_PAGE.match(paragraph) or IMAGE.fullmatch(paragraph) or re.fullmatch(r"\*(?: ?\*){2,}", paragraph):
+        return paragraph
+    heading, text = re.match(r"(#{1,6} )?(.*)", paragraph, re.S).groups()
+    closing = heading and re.search(r"#+$", text)
+    # `[^n1]` is a note made here; every other sign is the text's own.
+    text = MARKDOWN_INLINE.sub(lambda m: m[0] if m[0].startswith("[^n") else "\\" + m[0], text)
+    if closing:
+        text = text[:-len(closing[0])] + "\\" + closing[0]
+    return (heading or "") + MARKDOWN_START.sub(
+        lambda m: f"\\{m[1]}" if m[1] else f"{m[2]}\\{m[3]}", text)
+
+
+def new_book(location, into, lang=None, book_id=None, chapters=None, force=False, work=None, from_images=False):
+    """Make translated-books/<id>/ from a file or a link: book.json, glossary.json, STYLE.md, source/."""
+    folder = None
+    download_to = Path(tempfile.mkdtemp(prefix="belbook-"))
+    try:
+        address = location if re.match(r"https?://", location) else None
+        path = download(location, download_to) if address else Path(location)
+        if not path.is_file():
+            raise ValueError(f"Няма файла: {location}")
+        if path.suffix.lower() in ARCHIVES:
+            path = from_archive(path, download_to)
+        suffix = path.suffix.lower()
+        if suffix not in READERS:
+            raise ValueError(f"Невядомы фармат: {suffix or path.name}. Падыходзяць {READABLE}, таксама ў ZIP.")
+        book_id = book_id or slugify(path.stem)
+        folder = Path(into) / book_id
+        if folder.exists() and not force:
+            raise ValueError(f"Кніга ўжо ёсць: {folder}. Каб пачаць нанова, дадай --force.")
+        if folder.exists():
+            if path.resolve().is_relative_to(folder.resolve()):  # the original kept in the book itself
+                path = Path(shutil.copy(path, download_to))
+            shutil.rmtree(folder)
+        (folder / "source").mkdir(parents=True)
+        (folder / "chapters").mkdir()
+        readers = {".md": read_markdown, ".markdown": read_markdown, ".txt": read_text, ".epub": read_epub,
+                   ".docx": read_docx}
+        paged = suffix == ".pdf" or is_djvu(path)
+        if paged:
+            sections, meta = read_pdf(path, folder, chapters, from_images)
+        elif suffix in readers:
+            sections, meta = readers[suffix](path, folder, lang)
+        else:
+            sections, meta = read_html(path, folder, lang, address)
+        if not any(section["paragraphs"] for section in sections):
+            raise ValueError("У кнізе не знайшлося тэксту.")
+        text = "\n".join(IMAGE.sub("", p) for section in sections for p, _ in section["paragraphs"]
+                         if not READ_PAGE.match(p))
+        lang = language_tag(lang or text_language(text) or meta.get("original_lang"))
+        if not lang or not LANG.fullmatch(lang):
+            raise ValueError("Пазнач мову арыгінала: --lang (be, he, en, pl…).")
+        if lang == "be" and work == "translate":
+            raise ValueError("Кніга ўжо па-беларуску: перакладаць няма чаго.")
+        work = work or ("build" if lang == "be" else "translate")
+        if suffix not in (".md", ".markdown"):
+            for section in sections:
+                section["paragraphs"] = [(as_markdown(p), page) for p, page in section["paragraphs"]]
+        page_images(path, meta.get("page_images", []), folder)
+        original = folder / "original"
+        original.mkdir()
+        shutil.copyfile(path, original / path.name)
+        for section in sections:
+            section["paragraphs"] = [(CONTROL.sub("", signs_to_markdown(p)), page) for p, page in section["paragraphs"]]
+        # A book of one text is called by its heading when the file does not say its title.
+        titled = [section["title"] for section in sections if section["paragraphs"]]
+        title = (meta.get("original_title") or (titled[0] if len(titled) == 1 and not paged else "")) or ""
+        entries = []
+        number = 0
+        for section in sections:
+            if not section["paragraphs"]:
+                continue
+            number += 1
+            chapter_id = f"ch{number:02}"
+            size = sum(len(p) for p, _ in section["paragraphs"])
+            pieces = split_parts(section["paragraphs"]) if size > PART_CHARS else [section["paragraphs"]]
+            for index, piece in enumerate(pieces, 1):
+                piece_id = chapter_id if len(pieces) == 1 else f"{chapter_id}-{index}"
+                source = f"source/{piece_id}.{lang}.md"
+                (folder / source).write_text(source_text(piece), encoding="utf-8")
+                entry = {"id": piece_id, "title": "", "original_title": section["title"] or "",
+                         "source": source, "translation": f"chapters/{piece_id}.be.md"}
+                if len(pieces) > 1:
+                    entry |= {"part_of": chapter_id, "part": [index, len(pieces)]}
+                pages = sorted(page for _, page in piece if page)
+                if pages:
+                    entry["pdf_pages"] = [pages[0], pages[-1]]
+                entries.append(entry)
+        book = {"id": book_id, "title": "", "original_title": title,
+                "author": {"name": meta.get("author") or "", "be": "", "file_as": ""},
+                "original_lang": lang, "work": work, "model": "", "input": f"original/{path.name}",
+                "mode": "auto", "formats": list(FORMAT_TOOLS), "chapters": entries}
+        if (folder / "assets").is_dir():
+            book["assets"] = sorted(path.relative_to(folder).as_posix() for path in (folder / "assets").iterdir())
+        if paged:
+            book["pdf"] = f"original/{path.name}"
+        write_json(folder / "book.json", book)
+        write_json(folder / "glossary.json", [])
+        (folder / "STYLE.md").write_text(f"# {book_id}: стыль\n", encoding="utf-8")
+        print(f"Кніга: {folder}. Глаў: {number}; разам з часткамі: {len(entries)}.")
+        print(f"Мова: {lang}. " + ("Праца: пераклад." if work == "translate" else "Праца: толькі зборка."))
+        return folder
+    except BaseException:
+        # A folder without book.json is no book: the next try with the right parameters starts clean.
+        if folder and not (folder / "book.json").exists():
+            shutil.rmtree(folder, ignore_errors=True)
+        raise
+    finally:
+        shutil.rmtree(download_to, ignore_errors=True)
+
+
+# --- Progress and the state file --------------------------------------------------------------------------------
+
+def block_hashes(text):
+    return {mark[1]: hashlib.sha256(normalize(body).encode()).hexdigest()[:12]
+            for mark, body in units(text, SOURCE_MARK)}
+
+
+def record_hashes(root, book, chapters):
+    """What the translation was made from: a later change in the original shows up in status."""
+    for chapter in chapters:
+        source = root / chapter["source"]
+        if source.exists():
+            chapter["source_sha256"] = block_hashes(source.read_text(encoding="utf-8"))
+
+
+def book_status(root, book):
+    translating = is_translation(book)
+    chapters, changed, to_read, done = [], [], [], 0
+    for chapter in book["chapters"]:
+        source = root / chapter["source"]
+        source_text_ = source.read_text(encoding="utf-8") if source.exists() else ""
+        wanted = [mark[1] for mark, _ in units(source_text_, SOURCE_MARK)]
+        target = edition_text(root, book, chapter)
+        have = {mark[1] for mark, body in units(target.read_text(encoding="utf-8"), edition_mark(book))
+                if (NOTE_DEF.split(body, maxsplit=1)[0] if translating else body).strip() and not READ_PAGE.search(body)
+                } if target.exists() else set()
+        left = [block for block in wanted if block not in have] if wanted else ([] if have else ["*"])
+        to_read += READ_PAGE.findall(source_text_)
+        recorded = chapter.get("source_sha256", {}) if translating else {}
+        changed += [f"{chapter['id']}/{block}" for block, digest in block_hashes(source_text_).items()
+                    if block in recorded and recorded[block] != digest]
+        done += not left
+        chapters.append({"id": chapter["id"], "left": left})
+    missing = [name for name, value in (("title" if translating else "original_title", shown_title(book, book)),
+                                        ("author.name", book["author"].get("name")),
+                                        ("author.be", book["author"].get("be") or not translating),
+                                        ("author.file_as", book["author"].get("file_as")),
+                                        ("model", book.get("model") or not translating),
+                                        ("release.filename", book.get("release", {}).get("filename")))
+               if not value]
+    untitled = [chapter["id"] for chapter in book["chapters"] if not chapter.get("title")]
+    if untitled and translating:
+        missing.append(f"title у {untitled[0]}" if len(untitled) == 1 else
+                       f"title у {len(untitled)} главах і частках ({untitled[0]}…{untitled[-1]})")
+    return {"work": "translate" if translating else "build", "chapters": len(book["chapters"]), "done": done,
+            "next": next((entry["id"] for entry in chapters if entry["left"]), None),
+            "left": {entry["id"]: entry["left"] for entry in chapters if entry["left"]},
+            "changed": changed, "to_read": to_read, "missing": missing}
+
+
+def show_status(root, book, as_json):
+    status = book_status(root, book)
+    done = "перакладзена" if is_translation(book) else "гатова"
+    print(f"Глаў і частак {status['chapters']}, {done} {status['done']}.")
+    print(f"Наступная: {status['next']}." if status["next"] else f"{done.capitalize()} ўсё.")
+    if status["changed"]:
+        print(f"Арыгінал змяніўся пасля перакладу: {', '.join(status['changed'])}.")
+    if status["to_read"]:
+        print(f"Старонак без тэкставага слоя, якія трэба прачытаць з выяў: {len(status['to_read'])}.")
+    if status["missing"]:
+        print(f"Не запоўнена ў book.json: {', '.join(status['missing'])}.")
+    if as_json:
+        print(json.dumps(status, ensure_ascii=False, indent=2))
+    return 0
+
+
+def pack(root, destination):
+    """The book as one file to carry into a new chat: never the original file or the page images."""
+    destination = Path(destination)
+    destination.mkdir(parents=True, exist_ok=True)
+    book = read_json(root / "book.json")
+    archive = destination / f"{book['id']}.belbook.zip"
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as state:
+        for path in sorted(root.rglob("*")):
+            relative = path.relative_to(root)
+            top = relative.parts[0]
+            if not path.is_file() or (len(relative.parts) == 1 and top not in STATE_FILES):
+                continue
+            if len(relative.parts) > 1 and (top not in STATE_FOLDERS or relative.parts[:2] == ("source", "pages")):
+                continue
+            state.write(path, f"{book['id']}/{relative.as_posix()}")
+    print(archive)
+    return archive
+
+
+def unpack(archive, into, force=False):
+    with zipfile.ZipFile(archive) as state:
+        names = state.namelist()
+        top = {name.split("/", 1)[0] for name in names}
+        if len(top) != 1 or any(".." in Path(name).parts or name.startswith(("/", "\\")) or ":" in name
+                                for name in names):
+            raise ValueError("Гэта не стан кнігі belbook: файлы ў архіве не ляжаць у адной папцы кнігі.")
+        folder = Path(into) / top.pop()
+        if folder.exists() and not force:
+            raise ValueError(f"Кніга ўжо ёсць: {folder}. Каб замяніць яе станам з архіва, дадай --force.")
+        if folder.exists():
+            shutil.rmtree(folder)
+        state.extractall(into)
+    if not (folder / "book.json").exists():
+        raise ValueError("У архіве няма book.json.")
+    (folder / "chapters").mkdir(exist_ok=True)  # an archive holds no empty folder
+    print(folder)
+    return folder
+
+
+def tool_version(command):
+    try:
+        output = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                timeout=30).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return output.splitlines()[0].split()[-1] if output.strip() else None
+
+
+def has_font(family):
+    """True or False when it can be told, None when nothing here can tell."""
+    if shutil.which("fc-list"):
+        result = subprocess.run(["fc-list", family, "family"], capture_output=True, text=True, encoding="utf-8",
+                                errors="replace")
+        return bool(result.stdout.strip())
+    folders = [Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts",
+               Path(os.environ.get("LOCALAPPDATA", "~")) / "Microsoft" / "Windows" / "Fonts",
+               Path("~/Library/Fonts").expanduser(), Path("/Library/Fonts")]
+    compact = family.replace(" ", "")
+    found = [folder for folder in folders if folder.is_dir()]
+    if not found:
+        return None
+    return any(path.name.startswith(compact) for folder in found for path in folder.iterdir())
+
+
+def reachable(url):
+    try:
+        with urlopen(Request(url, method="HEAD", headers={"User-Agent": USER_AGENT}), timeout=8):
+            return True
+    except HTTPError:
+        return True
+    except (URLError, TimeoutError, OSError):
+        return False
+
+
+def environment():
+    pandoc = shutil.which("pandoc") and tool_version(["pandoc", "--version"])
+    return {
+        "python": sys.version.split()[0],
+        "pandoc": pandoc or None,
+        "xelatex": bool(shutil.which("xelatex")),
+        "font": has_font(PDF_FONT) if shutil.which("xelatex") else None,
+        "pdftotext": bool(shutil.which("pdftotext")),
+        "pdftoppm": bool(shutil.which("pdftoppm")),
+        "djvu": bool(shutil.which("ddjvu")),
+        "tesseract": bool(shutil.which("tesseract")),
+        "network": {host: reachable(url) for host, url in HOSTS.items()},
+    }
+
+
+def formats_available(env):
+    formats = ["md"]
+    if env["pandoc"]:
+        formats.append("epub")
+        if env["xelatex"] and env["font"] is not False:
+            formats.append("pdf")
+    return formats
+
+
+def describe_environment(env):
+    """The one line that tells the agent which files there will be; the person does not read it."""
+    files = [FORMAT_NAMES[name] for name in formats_available(env)] + ["стан кнігі"]
+    line = f"Пасля кожнай главы будуць {', '.join(files[:-1])} і {files[-1]}."
+    if not env["pandoc"]:
+        line += " Для EPUB і PDF няма Pandoc."
+    elif not env["xelatex"]:
+        line += " Для PDF няма XeLaTeX."
+    elif env["font"] is False:
+        line += " Для PDF няма шрыфту Noto Serif."
+    if not env["network"].get("wikipedia.org"):
+        line += " Вікіпедыя недаступная: імёны будуць з гласарыя і кэша, а новыя агент запіша паводле арыгінала, без праверкі."
+    return line
+
+
+def show_environment(args, manifest):
+    env = environment()
+    print(describe_environment(env))
+    if args.json:
+        print(json.dumps(env, ensure_ascii=False, indent=2))
+    if args.save:
+        book = read_json(manifest)
+        book["environment"] = env
+        write_json(manifest, book)
+    return 0
+
+
+# argparse's own words (usage, help, errors) in Belarusian; argparse looks them up through gettext.
+ARGPARSE_BE = {
+    "usage: ": "выкарыстанне: ",
+    "positional arguments": "аргументы",
+    "options": "параметры",
+    "show this help message and exit": "Паказаць гэтую даведку і выйсці.",
+    "%(prog)s: error: %(message)s\n": "%(prog)s: памылка: %(message)s\n",
+    "the following arguments are required: %s": "не хапае: %s",
+    "unrecognized arguments: %s": "незразумелыя аргументы: %s",
+    "argument %(argument_name)s: %(message)s": "%(argument_name)s: %(message)s",
+    "expected one argument": "не хапае значэння",
+    "expected at least one argument": "не хапае хаця б аднаго значэння",
+    "not allowed with argument %s": "нельга разам з %s",
+    "one of the arguments %s is required": "патрэбны адзін з %s",
+    "ambiguous option: %(option)s could match %(matches)s": "незразумела, што значыць %(option)s: %(matches)s",
+    "invalid %(type)s value: %(value)r": "няправільнае значэнне: %(value)r",
+}
+METAVARS = {"book": "ПАПКА", "pdf": "PDF", "chapter": "ГЛАВА", "through": "ГЛАВА", "output": "ПАПКА",
+            "ocr_lang": "МОВА", "lang": "МОВА", "formats": "ФАРМАТЫ", "id": "ID", "chapters": "СТАРОНКІ",
+            "into": "ПАПКА", "work": "ПРАЦА", "terms": "НАЗВА", "input": "ФАЙЛ", "archive": "ZIP"}
+
+
+class HelpFormatter(argparse.HelpFormatter):
+    """Lines break between words only: «кніга-прыклад» and translated-books/ stay whole."""
+
+    def _split_lines(self, text, width):
+        return textwrap.wrap(" ".join(text.split()), width, break_on_hyphens=False)
+
+
+class Parser(argparse.ArgumentParser):
+    """argparse with an unknown command named in Belarusian, without Python's quotes."""
+
+    def __init__(self, *args, **kwargs):
+        kwargs.setdefault("formatter_class", HelpFormatter)
+        super().__init__(*args, **kwargs)
+
+    def _check_value(self, action, value):
+        if action.choices is not None and value not in action.choices:
+            what = "невядомая каманда" if isinstance(action, argparse._SubParsersAction) else "няма такога значэння:"
+            raise argparse.ArgumentError(None, f"{what} {value}. Ёсць: {', '.join(map(str, action.choices))}.")
+
+
+def main():
+    # Messages are Belarusian; a Windows console defaults to a code page without Cyrillic.
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8")
+    argparse._ = lambda text: ARGPARSE_BE.get(text, text)
+    parser = Parser(description=__doc__)
+    parser.add_argument("--book", type=Path, default=ROOT.parent.parent / "translated-books" / "tshemerinsky-motele" / "book.json",
+                        help="Папка кнігі або яе book.json. Без --book бярэцца кніга-прыклад.")
+    sub = parser.add_subparsers(dest="command", metavar="КАМАНДА", required=True)
+    extract_parser = sub.add_parser("extract", help="Выняць тэкст PDF па старонках.")
+    extract_parser.add_argument("--pdf", type=Path, help="Арыгінал кнігі, PDF або DjVu.")
+    extract_parser.add_argument("--chapter", help="Глава, напрыклад ch01.")
+    extract_parser.add_argument("--output", type=Path, help="Куды запісаць тэкст.")
+    extract_parser.add_argument("--ocr-lang", help="Мова Tesseract для старонак без тэкставага слоя.")
+    lookup_parser = sub.add_parser("lookup", help="Знайсці назву ў гласарыі, Вікіпедыі і Вікіданых.")
+    lookup_parser.add_argument("terms", nargs="+", help="Назвы, як у арыгінале, або нумары Вікіданых (Q…).")
+    lookup_parser.add_argument("--lang", help="Мова Вікіпедыі, калі шукаць трэба не на мове арыгінала.")
+    mode = lookup_parser.add_mutually_exclusive_group()
+    mode.add_argument("--offline", action="store_true", help="Толькі гласарый і кэш, без сеткі.")
+    mode.add_argument("--refresh", action="store_true", help="Запытаць Вікіпедыю нанова, не гледзячы ў кэш.")
+    check_parser = sub.add_parser("check", help="Праверыць блокі, гласарый, зноскі, падазроныя сімвалы і апісанні выяў.")
+    check_parser.add_argument("--chapter", help="Толькі гэтая глава, напрыклад ch01.")
+    facts_parser = sub.add_parser("facts", help="Паказаць праверкі фактаў з крыніцамі і тэкстам вакол.")
+    facts_parser.add_argument("--chapter", help="Толькі гэтая глава, напрыклад ch01.")
+    facts_parser.add_argument("--pending", action="store_true",
+                              help="Паказаць толькі няпэўныя факты і састарэлыя цытаты.")
+    build_parser = sub.add_parser("build", help="Сабраць Markdown, EPUB і PDF.")
+    scope = build_parser.add_mutually_exclusive_group()
+    scope.add_argument("--chapter", help="Сабраць адну главу.")
+    scope.add_argument("--through", help="Сабраць пераклад да гэтай главы ўключна.")
+    build_parser.add_argument("--output", type=Path, help="Куды класці выданні. Па змаўчанні dist/ у папцы кнігі.")
+    build_parser.add_argument("--formats",
+                              help="Што сабраць, праз коску: md, epub, pdf. Па змаўчанні formats з book.json, "
+                                   "а калі іх няма, усё.")
+    env_parser = sub.add_parser("env", help="Праверыць, што ёсць у асяроддзі і якія фарматы будуць.")
+    env_parser.add_argument("--json", action="store_true", help="Паказаць усё знойдзенае ў JSON.")
+    env_parser.add_argument("--save", action="store_true", help="Запісаць знойдзенае ў book.json кнігі.")
+    new_parser = sub.add_parser("new", help="Пачаць кнігу з файла ці спасылкі: PDF, DjVu, EPUB, DOCX, TXT, MD, HTML, таксама ў ZIP.")
+    new_parser.add_argument("input", help="Файл або спасылка.")
+    new_parser.add_argument("--lang", help="Мова арыгінала, калі яе няма ў файле: he, en, pl…")
+    new_parser.add_argument("--work", choices=WORKS,
+                            help="build — толькі сабраць кнігу на яе мове, translate — перакласці. Без --work "
+                                 "беларуская кніга збіраецца, іншая перакладаецца.")
+    new_parser.add_argument("--id", help="Папка кнігі: <аўтар>-<кніга> лацінкай.")
+    new_parser.add_argument("--from-images", action="store_true",
+                            help="Для PDF і DjVu: не браць тэкставы слой, калі ён сапсаваны, а чытаць усе старонкі з выяў.")
+    new_parser.add_argument("--chapters", help="Для PDF і DjVu: старонкі глаў, напрыклад 1-12,13-30,31-44.")
+    new_parser.add_argument("--into", type=Path, default=Path("translated-books"),
+                            help="Дзе ствараць папку кнігі. Па змаўчанні translated-books/ у бягучай папцы.")
+    new_parser.add_argument("--force", action="store_true", help="Пачаць нанова, калі папка ўжо ёсць.")
+    pages_parser = sub.add_parser("pages", help="Аднавіць з арыгінала выявы старонак, якія яшчэ трэба прачытаць.")
+    pages_parser.add_argument("--pdf", type=Path, required=True, help="Арыгінал кнігі, PDF або DjVu.")
+    status_parser = sub.add_parser("status", help="Паказаць, што гатова, што наступнае, што змянілася ў арыгінале і што не запоўнена ў book.json.")
+    status_parser.add_argument("--json", action="store_true", help="Усё, што вядома, у JSON.")
+    pack_parser = sub.add_parser("pack", help="Спакаваць стан кнігі ў <id>.belbook.zip.")
+    pack_parser.add_argument("--output", type=Path, default=Path.cwd(), help="Папка для архіва. Па змаўчанні бягучая.")
+    unpack_parser = sub.add_parser("unpack", help="Распакаваць стан кнігі, каб працягнуць.")
+    unpack_parser.add_argument("archive", type=Path, help="Файл <id>.belbook.zip.")
+    unpack_parser.add_argument("--into", type=Path, default=Path("translated-books"),
+                               help="Дзе ствараць папку кнігі. Па змаўчанні translated-books/ у бягучай папцы.")
+    unpack_parser.add_argument("--force", action="store_true", help="Замяніць кнігу, калі яна ўжо ёсць.")
+    for each in (parser, *sub.choices.values()):
+        for action in each._actions:
+            if action.nargs != 0 and action.dest in METAVARS and action.metavar is None:
+                action.metavar = METAVARS[action.dest]
+    args = parser.parse_args()
+    try:
+        manifest = args.book.resolve()
+        if manifest.is_dir():
+            manifest = manifest / "book.json"
+        if args.command == "env":
+            return show_environment(args, manifest)
+        if args.command == "new":
+            folder = new_book(args.input, args.into, lang=args.lang, book_id=args.id, chapters=args.chapters,
+                              force=args.force, work=args.work, from_images=args.from_images)
+            return show_status(folder, read_json(folder / "book.json"), False)
+        if args.command == "unpack":
+            folder = unpack(args.archive, args.into, force=args.force)
+            return show_status(folder, read_json(folder / "book.json"), False)
+        root, book = manifest.parent, read_json(manifest)
+        if args.command == "status":
+            return show_status(root, book, args.json)
+        if args.command == "pages":
+            restore_pages(root, args.pdf)
+            return 0
+        if args.command == "pack":
+            pack(root, args.output)
+            return 0
+        if args.command == "extract":
+            return extract(root, book, args) or 0
+        if args.command == "lookup":
+            return lookup(root, book, args)
+        if args.command == "check":
+            return check(root, book, select_chapters(book, args.chapter), only_translated=not args.chapter)
+        if args.command == "facts":
+            return facts(root, book, args)
+        return build(root, book, args) or 0
+    except (OSError, subprocess.CalledProcessError, ValueError, KeyError, zipfile.BadZipFile) as exc:
+        message = explain(exc)
+        print(f"belbook: {message[:1].upper()}{message[1:]}", file=sys.stderr)
+        return 1
+
+
+def explain(exc):
+    """An error in the words of the person who reads it; Python's own texts are in English."""
+    if isinstance(exc, subprocess.CalledProcessError):
+        tool = Path(str(exc.cmd[0] if isinstance(exc.cmd, (list, tuple)) else exc.cmd).split()[0]).name
+        return f"Праграма {tool} завяршылася з памылкай (код {exc.returncode})."
+    if isinstance(exc, HTTPError):
+        return f"сервер адказаў памылкай {exc.code} ({exc.url})."
+    if isinstance(exc, URLError):
+        return "няма сеткі або сервер не адказвае."
+    if isinstance(exc, zipfile.BadZipFile):
+        return "файл пашкоджаны або гэта не архіў ZIP (EPUB, DOCX і стан кнігі — архівы ZIP)."
+    if isinstance(exc, KeyError):
+        return f"у файлах кнігі (book.json, glossary.json або facts.json) няма поля «{exc.args[0]}»."
+    if isinstance(exc, OSError):
+        reason = OS_ERRORS.get(exc.errno, "не ўдалося прачытаць або запісаць")
+        return f"{reason}: {exc.filename}." if exc.filename else f"{reason}."
+    return str(exc)
+
+
+# The operating system words its errors in English; these are the ones a person meets.
+OS_ERRORS = {
+    errno.ENOENT: "няма такога файла ці папкі",
+    errno.EISDIR: "тут папка, а патрэбны файл",
+    errno.ENOTDIR: "тут файл, а патрэбна папка",
+    errno.EACCES: "няма доступу",
+    errno.EPERM: "няма доступу",
+    errno.EEXIST: "такі файл ужо ёсць",
+    errno.ENOSPC: "на дыску няма месца",
+}
+
+
+if __name__ == "__main__":
+    sys.exit(main())

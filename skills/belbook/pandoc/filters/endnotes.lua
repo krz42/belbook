@@ -1,7 +1,9 @@
--- EPUB: the notes of the whole book, numbered through, in one «Зноскі» section at the end.
+-- EPUB: the notes of the whole book, numbered through, in one section at the end.
 -- A reference is marked noteref, so an e-reader that can opens the note in a pop-up;
 -- the note's number links back to the text. belbook turns the notes into one list of endnotes after pandoc.
 
+local headings = {be = "Зноскі", ru = "Примечания", uk = "Примітки", pl = "Przypisy", de = "Anmerkungen",
+  lt = "Pastabos", es = "Notas", it = "Note", cs = "Poznámky", he = "הערות"}
 local notes = {}
 
 local function note(element)
@@ -27,7 +29,8 @@ function Pandoc(doc)
   if #notes == 0 then
     return doc
   end
-  doc.blocks:insert(pandoc.Header(1, "Зноскі", pandoc.Attr("notes", {},
+  local lang = pandoc.utils.stringify(doc.meta.lang or "be")
+  doc.blocks:insert(pandoc.Header(1, headings[lang] or "Notes", pandoc.Attr("notes", {},
     {["epub:type"] = "endnotes", role = "doc-endnotes"})))
   doc.blocks:extend(notes)
   return doc
